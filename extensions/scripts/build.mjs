@@ -9,6 +9,7 @@ for (const browser of ["chromium", "firefox"]) {
       "shared/popup.ts",
       "shared/options.ts",
       "shared/bypass.ts",
+      "shared/video.ts",
     ],
     bundle: true,
     outdir,

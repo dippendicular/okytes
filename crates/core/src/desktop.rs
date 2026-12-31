@@ -74,6 +74,26 @@ pub struct MediaChoice {
     pub extension: String,
 }
 
+/// Helper programs that site videos need, and the state of fetching them.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export)]
+pub struct VideoTools {
+    /// Names of the programs that are not available yet.
+    pub missing: Vec<String>,
+    /// Okytes can fetch them on this platform after the user agrees.
+    pub can_install: bool,
+    /// Approximate download size of the missing programs in bytes.
+    pub size: f64,
+    /// A download of the programs is running.
+    pub installing: bool,
+    /// Bytes received by that download.
+    pub received: f64,
+    /// Approximate bytes expected by that download.
+    pub total: f64,
+    /// Why the last download of the programs failed.
+    pub error: Option<String>,
+}
+
 /// Persisted presentation and queue settings.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export)]
@@ -415,6 +435,22 @@ pub trait DesktopService: Send + Sync {
             let _ = url;
             Err(crate::error::EngineError::Config(
                 "media inspection is unavailable".into(),
+            ))
+        })
+    }
+    /// Report the helper programs for site videos.
+    fn video_tools(&self) -> Reply<'_, VideoTools> {
+        Box::pin(async {
+            Err(crate::error::EngineError::Config(
+                "video tools are unavailable".into(),
+            ))
+        })
+    }
+    /// Fetch the missing helper programs. Call only after the user agreed.
+    fn install_video_tools(&self) -> Reply<'_, ()> {
+        Box::pin(async {
+            Err(crate::error::EngineError::Config(
+                "video tools are unavailable".into(),
             ))
         })
     }

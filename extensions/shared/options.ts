@@ -3,10 +3,11 @@ import { defaults, normalizeRules, validUrl } from "./rules";
 const field = (id: string) => document.getElementById(id) as HTMLInputElement;
 const status = document.getElementById("status") as HTMLParagraphElement;
 void api.storage.local
-  .get("rules")
+  .get(["rules", "videoButton"])
   .then((value) => {
     const rules = value.rules ? normalizeRules(value.rules) : defaults;
     field("enabled").checked = rules.enabled;
+    field("video").checked = value.videoButton === true;
     for (const key of ["allow", "deny", "types"] as const)
       field(key).value = rules[key].join(" ");
     field("min").value = String(rules.minBytes);
@@ -29,7 +30,7 @@ document.getElementById("rules")?.addEventListener("submit", (event) => {
       maxBytes: Number(field("max").value),
     });
     void api.storage.local
-      .set({ rules })
+      .set({ rules, videoButton: field("video").checked })
       .then(() => {
         status.textContent = "Rules saved.";
       })

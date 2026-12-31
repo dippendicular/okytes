@@ -7,6 +7,6 @@ license.workspace = true
 
 [dependencies]
 okytes-core.workspace = true
-okytes-daemon-api = { version = "=0.0.2", path = "../../crates/daemon-api" }
+okytes-daemon-api = { version = "=0.0.3", path = "../../crates/daemon-api" }
 tokio.workspace = true
 serde_json.workspace = true

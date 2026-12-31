@@ -117,7 +117,8 @@ CLI commands and flags may evolve before the stable release.
 
 Browser extensions hand supported downloads to the native engine. When interception is unavailable, the browser can continue using its own download handling.
 
-If a link is missed, use **Open Quick Download** in the attached desktop app or
+If a link is missed, choose **Quick** in the desktop app. It opens a local page
+and shows a one-use code to paste there. With a separate daemon, use
 `okytes-cli quick --open` with your daemon connection configured. This opens the
 correct local address. A daemon configured on port 65432 serves:
 
@@ -127,9 +128,9 @@ Enter the one-use approval code from the trusted desktop or CLI, paste a direct
 HTTP/HTTPS link, and download through the installed Rust engine. The page shows
 the shared queue, progress, retries, and pause/resume/cancel and priority controls.
 
-Quick Download requires the local daemon to be running with `--quick`; see the
+The desktop app needs no setup. A separate daemon must run with `--quick`; see the
 [setup instructions](INSTALLATION.md#quick-download-in-a-local-browser). Transfers
-continue after the tab closes while that daemon runs. Pair each new or reloaded
+continue after the tab closes while the app or daemon runs. Pair each new or reloaded
 tab again. Links that depend on browser cookies or expired site tokens may need
 the extension or a fresh direct URL.
 

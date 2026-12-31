@@ -178,48 +178,100 @@ pub fn retry_delay(
 /// Thread-safe wrapper around the connection tracker.
 pub type SharedConnectionTracker = Arc<Mutex<ConnectionTracker>>;
 
-/// Throughput hill-climber with bounded exploration, latency checks, health
-/// backoff and a frozen plateau to avoid repeated no-gain probes.
+/// Observation windows (about 250 ms each) given to a changed worker count
+/// before it is judged. A new connection first pays for DNS, TCP, TLS and slow
+/// start, so measuring sooner makes every extra connection look useless.
+const SETTLE_WINDOWS: u32 = 4;
+/// Windows averaged for one measurement.
+const MEASURE_WINDOWS: u32 = 4;
+/// First and longest pause between probes after one brought no gain. Networks
+/// change during a long download, so a rejected count is never final.
+const RETRY_WINDOWS: u32 = 120;
+const MAX_RETRY_WINDOWS: u32 = 960;
+/// Pause after a connection failure, and the time one burst of resets counts
+/// as a single event.
+const FAILURE_WINDOWS: u32 = 40;
+const BURST_WINDOWS: u32 = 8;
+
+/// Running average over a fixed number of windows, after a settling period.
+#[derive(Default)]
+struct Sample {
+    skip: u32,
+    sum: f64,
+    count: u32,
+}
+impl Sample {
+    fn settling() -> Self {
+        Self {
+            skip: SETTLE_WINDOWS,
+            ..Self::default()
+        }
+    }
+    fn add(&mut self, value: f64) -> Option<f64> {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
+        self.sum += value;
+        self.count += 1;
+        (self.count >= MEASURE_WINDOWS).then(|| self.sum / f64::from(self.count))
+    }
+}
+
+enum Phase {
+    /// Measuring the current worker count.
+    Baseline(Sample),
+    /// Measuring a raised count against the previous one.
+    Probe {
+        old: usize,
+        baseline: f64,
+        latency_ms: Option<f64>,
+        sample: Sample,
+    },
+    /// Holding a count until the pause ends or throughput clearly changes.
+    Hold { baseline: Option<f64>, left: u32 },
+}
+
+/// Throughput hill-climber: raises the worker count in growing steps while the
+/// aggregate gain justifies it, holds on a plateau, and probes again later.
 pub struct AdaptiveConcurrency {
     limit: usize,
     max: usize,
-    baseline: Option<f64>,
-    windows: u32,
-    probe: Option<(usize, f64, f64, u32)>,
-    frozen: bool,
+    phase: Phase,
+    /// Next pause after a probe without gain; doubles up to the maximum.
+    retry: u32,
+    /// Windows left in which further failures belong to the same burst.
+    burst: u32,
     latency_ms: Option<f64>,
-    probe_latency_ms: Option<f64>,
 }
 impl AdaptiveConcurrency {
-    /// Start with two workers when possible. One worker is often still inside
-    /// TCP slow-start by the time the first throughput window closes; a small
-    /// bounded warm-up gives range-capable large files immediate acceleration.
-    /// Health feedback still drops to one on resets or throttling.
+    /// Start with four workers when allowed, fewer than a browser opens to one
+    /// host. Failures still cut that count immediately.
     pub fn new(max: usize) -> Self {
         Self {
-            limit: max.clamp(1, 2),
+            limit: max.clamp(1, 4),
             max: max.max(1),
-            baseline: None,
-            windows: 0,
-            probe: None,
-            frozen: false,
+            phase: Phase::Baseline(Sample::settling()),
+            retry: RETRY_WINDOWS,
+            burst: 0,
             latency_ms: None,
-            probe_latency_ms: None,
         }
     }
     /// Current worker admission limit.
     pub fn limit(&self) -> usize {
         self.limit
     }
-    /// Connection resets and throttling cut admission immediately. Header
-    /// latency is retained as a saturation signal for candidate evaluation.
+    /// Connection resets and throttling cut admission immediately, once per
+    /// burst. Header latency is retained as a saturation signal for probes.
     pub fn health(&mut self, failures: u32, latency_ms: f64) {
-        if failures > 0 {
+        if failures > 0 && self.burst == 0 {
             self.limit = (self.limit / 2).max(1);
-            self.probe = None;
-            self.baseline = None;
-            self.windows = 0;
-            self.frozen = true;
+            self.burst = BURST_WINDOWS;
+            self.phase = Phase::Hold {
+                baseline: None,
+                left: FAILURE_WINDOWS.max(self.retry / 3),
+            };
+            self.retry = (self.retry * 2).min(MAX_RETRY_WINDOWS);
         }
         if latency_ms.is_finite() && latency_ms > 0.0 {
             self.latency_ms = Some(
@@ -228,100 +280,127 @@ impl AdaptiveConcurrency {
             );
         }
     }
-    /// Evaluate a bounded probe after two stable EWMA windows. More workers
-    /// remain only after a >=12% aggregate gain; a failed probe freezes further
-    /// exploration until conditions materially change. One settling window and
-    /// two measured windows prevent single completion bursts driving changes.
+    /// Feed one throughput window. A raised count stays only when it returns at
+    /// least a quarter of the ideal proportional gain, and never less than 10%,
+    /// so ordinary noise on a full link cannot pass as an improvement.
     pub fn observe(&mut self, throughput: f64) {
+        self.burst = self.burst.saturating_sub(1);
         if !throughput.is_finite() || throughput <= 0.0 {
             return;
         }
-        if let Some((old, baseline, sum, samples)) = self.probe {
-            if samples == 0 {
-                self.probe = Some((old, baseline, 0.0, 1));
-                return;
+        match &mut self.phase {
+            Phase::Baseline(sample) => {
+                if let Some(baseline) = sample.add(throughput) {
+                    self.advance(baseline);
+                }
             }
-            let sum = sum + throughput;
-            if samples < 2 {
-                self.probe = Some((old, baseline, sum, samples + 1));
-                return;
+            Phase::Probe {
+                old,
+                baseline,
+                latency_ms,
+                sample,
+            } => {
+                let Some(candidate) = sample.add(throughput) else {
+                    return;
+                };
+                let (old, baseline) = (*old, *baseline);
+                let ideal = self.limit as f64 / old as f64 - 1.0;
+                let slower = latency_ms
+                    .zip(self.latency_ms)
+                    .is_some_and(|(before, after)| {
+                        after > before * 1.5 && candidate < baseline * 1.25
+                    });
+                if candidate >= baseline * (1.0 + (ideal * 0.25).max(0.10)) && !slower {
+                    self.retry = RETRY_WINDOWS;
+                    self.advance(candidate);
+                } else {
+                    self.limit = old;
+                    self.phase = Phase::Hold {
+                        baseline: Some(baseline),
+                        left: self.retry,
+                    };
+                    self.retry = (self.retry * 2).min(MAX_RETRY_WINDOWS);
+                }
             }
-            let candidate = sum / 2.0;
-            let latency_penalty = self
-                .probe_latency_ms
-                .zip(self.latency_ms)
-                .is_some_and(|(before, after)| after > before * 1.5 && candidate < baseline * 1.25);
-            if candidate >= baseline * 1.12 && !latency_penalty {
-                self.baseline = Some(candidate);
-                self.frozen = false;
-            } else {
-                self.limit = old;
-                self.baseline = Some(baseline);
-                self.frozen = true;
+            Phase::Hold { baseline, left } => {
+                *left = left.saturating_sub(1);
+                let settled = *baseline.get_or_insert(throughput);
+                // Fewer connections never make a slower link faster, so a drop
+                // is measured again like a rise, without lowering the count.
+                let changed = (throughput - settled).abs() > settled * 0.25;
+                if *left == 0 || (changed && self.burst == 0) {
+                    self.phase = Phase::Baseline(Sample::settling());
+                }
             }
-            self.probe = None;
-            self.windows = 0;
+        }
+    }
+    /// Try half as many workers again, or hold at the configured maximum.
+    fn advance(&mut self, baseline: f64) {
+        if self.limit >= self.max {
+            self.phase = Phase::Hold {
+                baseline: Some(baseline),
+                left: MAX_RETRY_WINDOWS,
+            };
             return;
         }
-        let Some(baseline) = self.baseline else {
-            self.baseline = Some(throughput);
-            return;
+        let old = self.limit;
+        self.limit = (old + (old / 2).max(1)).min(self.max);
+        self.phase = Phase::Probe {
+            old,
+            baseline,
+            latency_ms: self.latency_ms,
+            sample: Sample::settling(),
         };
-        if self.frozen {
-            // No repeated probes on a flat link: noise within 25% stays frozen.
-            if (throughput - baseline).abs() > baseline * 0.25 {
-                self.frozen = false;
-                self.baseline = Some(throughput);
-                self.windows = 0;
-            }
-            return;
-        }
-        if throughput < baseline * 0.75 && self.limit > 1 {
-            self.limit -= 1;
-            self.baseline = Some(throughput);
-            self.windows = 0;
-            return;
-        }
-        self.baseline = Some(baseline * 0.7 + throughput * 0.3);
-        self.windows += 1;
-        if self.windows >= 2 && self.limit < self.max {
-            let baseline = self.baseline.unwrap_or(throughput);
-            self.probe_latency_ms = self.latency_ms;
-            self.probe = Some((self.limit, baseline, 0.0, 0));
-            self.limit += 1;
-            self.windows = 0;
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Drive the controller against a link model: `rate` maps workers to speed,
+    /// and the engine's EWMA delays what the controller sees.
+    fn drive(scheduler: &mut AdaptiveConcurrency, windows: usize, rate: impl Fn(usize) -> f64) {
+        let mut ewma = EwmaThroughput::new(0.3);
+        for _ in 0..windows {
+            ewma.record(rate(scheduler.limit()) as u64, Duration::from_secs(1));
+            scheduler.observe(ewma.value());
+        }
+    }
+
     #[test]
-    fn adaptive_probes_gain_then_health_backs_off() {
-        let mut scheduler = AdaptiveConcurrency::new(3);
+    fn per_connection_throttling_climbs_to_the_maximum() {
+        let mut scheduler = AdaptiveConcurrency::new(12);
+        assert_eq!(scheduler.limit(), 4);
+        drive(&mut scheduler, 60, |workers| workers as f64 * 1_000_000.0);
+        assert_eq!(scheduler.limit(), 12);
+    }
+
+    #[test]
+    fn a_failure_burst_cuts_once_and_the_count_recovers() {
+        let mut scheduler = AdaptiveConcurrency::new(8);
+        for _ in 0..4 {
+            scheduler.health(1, 0.0);
+        }
         assert_eq!(scheduler.limit(), 2);
-        for _ in 0..3 {
-            scheduler.observe(100.0);
-        }
-        assert_eq!(scheduler.limit(), 3);
-        for _ in 0..3 {
-            scheduler.observe(200.0);
-        }
-        for _ in 0..2 {
-            scheduler.observe(200.0);
-        }
-        assert_eq!(scheduler.limit(), 3);
-        scheduler.health(1, 100.0);
-        assert_eq!(scheduler.limit(), 1);
+        drive(&mut scheduler, 200, |workers| workers as f64 * 1_000_000.0);
+        assert_eq!(scheduler.limit(), 8);
+    }
+
+    #[test]
+    fn a_rejected_probe_is_repeated_after_the_network_improves() {
+        let mut scheduler = AdaptiveConcurrency::new(12);
+        drive(&mut scheduler, 40, |_| 5_000_000.0);
+        assert_eq!(scheduler.limit(), 4);
+        drive(&mut scheduler, 60, |workers| workers as f64 * 2_000_000.0);
+        assert_eq!(scheduler.limit(), 12);
     }
 
     proptest::proptest! {
         #[test]
-        fn saturated_link_settles_without_oscillation(noise in proptest::collection::vec(-4i32..=4, 100..300), max in 2usize..128) {
+        fn saturated_link_probes_rarely_and_returns(noise in proptest::collection::vec(-4i32..=4, 100..300), max in 4usize..128) {
             let mut scheduler=AdaptiveConcurrency::new(max);let mut changes=0;let mut previous=scheduler.limit();
             for sample in noise {scheduler.observe(100.0+sample as f64);if scheduler.limit()!=previous {changes+=1;previous=scheduler.limit();}proptest::prop_assert!(scheduler.limit()>=1 && scheduler.limit()<=max);}
-            proptest::prop_assert!(changes<=2);proptest::prop_assert!(scheduler.limit()<=2);
+            proptest::prop_assert!(changes<=4);proptest::prop_assert!(scheduler.limit()<=6);
         }
     }
 

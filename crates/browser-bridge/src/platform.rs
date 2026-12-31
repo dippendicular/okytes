@@ -84,6 +84,11 @@ mod native {
         file.take(513).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+    pub fn spawn_detached(command: &mut std::process::Command) -> io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        // Its own group, so signals aimed at the browser do not reach it.
+        command.process_group(0).spawn().map(drop)
+    }
 }
 
 #[cfg(windows)]
@@ -225,6 +230,32 @@ mod native {
         }
         file.write_all(bytes)?;
         file.sync_all()
+    }
+    pub fn spawn_detached(command: &mut std::process::Command) -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::{
+            Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
+            System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            },
+        };
+        for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: only clears the inherit flag on this process's own standard
+            // handles; an absent handle makes the call fail without effect. The
+            // app must not keep the browser's message pipes open.
+            unsafe {
+                SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+        // Browsers end the host's job object with the connection; the app must
+        // leave it. A job that forbids leaving fails the call, so retry inside.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        command.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
+        if command.spawn().is_ok() {
+            return Ok(());
+        }
+        command.creation_flags(DETACHED_PROCESS).spawn().map(drop)
     }
     pub fn read_private(path: &Path) -> io::Result<Vec<u8>> {
         use std::io::Read;

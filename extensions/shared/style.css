@@ -1,64 +1,326 @@
+/* The app's neutrals; blue is for the one main action and the switch. */
 :root {
-  font:
-    15px/1.5 system-ui,
-    sans-serif;
   color-scheme: light dark;
+  --ground: #ffffff;
+  --surface: #f3f3f2;
+  --line: #dcdcda;
+  --text: #1a1a19;
+  --muted: #5e5e5b;
+  --primary: #0062d1;
+  --primary-hover: #0052b0;
+  --focus: #0062d1;
+  --on: #14713f;
+  --bad: #b8261b;
+  font:
+    14px/1.45 "Segoe UI Variable Text",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #1d1d1c;
+    --surface: #282827;
+    --line: #454543;
+    --text: #f0f0ed;
+    --muted: #a8a8a4;
+    --focus: #6db3ff;
+    --on: #7bcb98;
+    --bad: #ff9d8f;
+  }
+}
+* {
+  box-sizing: border-box;
 }
 body {
-  margin: 20px;
-  min-width: 340px;
-  max-width: 680px;
+  margin: 0;
+  background: var(--ground);
+  color: var(--text);
+}
+.popup {
+  width: 348px;
+  padding: 0 16px 16px;
+}
+/* Matches the app's rail: pale in light, navy in dark. */
+.popup header {
+  margin: 0 -16px 16px;
+  padding: 12px 12px 12px 16px;
+  background: var(--surface);
+  --surface: #f3f3f2;
+}
+.popup header button.icon:hover {
+  background: var(--line);
+}
+@media (prefers-color-scheme: dark) {
+  .popup header {
+    --surface: #001b47;
+    --line: rgb(255 255 255 / 15%);
+    --muted: #b4c4de;
+  }
+}
+.options {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 32px 24px 48px;
 }
 h1 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.25;
+}
+.options h1 {
   font-size: 22px;
 }
 h2 {
-  font-size: 18px;
-  margin-top: 28px;
+  margin: 32px 0 4px;
+  font-size: 17px;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+header > div {
+  flex: 1;
+}
+header img {
+  object-fit: contain;
+}
+#connection {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+#connection::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+#connection[data-state="on"]::before {
+  background: var(--on);
+}
+#connection[data-state="error"]::before {
+  background: var(--bad);
 }
 label {
   display: block;
-  margin-top: 12px;
+  margin-top: 14px;
+}
+.field-label {
+  margin: 16px 0 6px;
+  font-weight: 600;
 }
 textarea,
 input:not([type="checkbox"]) {
-  box-sizing: border-box;
   width: 100%;
-  padding: 8px;
+  margin-top: 4px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
   font: inherit;
+}
+textarea {
+  display: block;
+  resize: vertical;
+}
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 button {
-  margin: 10px 6px 0 0;
-  padding: 8px 12px;
-  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  margin-top: 12px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface);
+  color: inherit;
   font: inherit;
-}
-:focus-visible {
-  outline: 3px solid #397ed6;
-  outline-offset: 3px;
-}
-#status {
   font-weight: 600;
 }
-
-.brand {
-  display: inline-block;
-  background: #fff;
-  border-radius: 8px;
-  padding: 8px 12px;
+button:hover {
+  border-color: var(--focus);
 }
-.brand img {
-  display: block;
-  width: 180px;
-  height: auto;
+button:active {
+  background: var(--line);
 }
-label.toggle {
+button:disabled {
+  opacity: 0.55;
+}
+button.primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+}
+button.primary:hover {
+  background: var(--primary-hover);
+}
+button.primary:active {
+  background: #083fa8;
+}
+button.icon {
+  width: 36px;
+  margin: 0;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+button.icon:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.popup .primary {
+  width: 100%;
+  min-height: 40px;
+}
+h2.field-label {
+  font-size: 14px;
+}
+.tools button {
+  width: 100%;
+  margin-top: 8px;
+}
+#found {
+  max-height: 224px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+#found details + details {
+  border-top: 1px solid var(--line);
+}
+#found summary {
   display: flex;
-  gap: 8px;
   align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  background: var(--surface);
+  font-weight: 600;
+  list-style: none;
+}
+#found summary svg {
+  margin-left: auto;
+  color: var(--muted);
+  transition: rotate 140ms ease-out;
+}
+#found details[open] > summary svg {
+  rotate: 180deg;
+}
+#found .title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#found button {
+  width: 100%;
+  min-height: 34px;
+  margin: 0;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-weight: 400;
+}
+#found button:hover {
+  background: var(--surface);
+}
+#found button svg {
+  width: 16px;
+  height: 16px;
+  color: var(--primary);
+}
+@media (prefers-color-scheme: dark) {
+  #found button svg {
+    color: var(--focus);
+  }
+}
+#found .detail {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+#found :focus-visible {
+  outline-offset: -2px;
+}
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
 }
 .hint {
-  margin: 4px 0 0;
-  font-size: 13px;
-  opacity: 0.8;
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+input[role="switch"] {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  border-radius: 11px;
+  background: var(--muted);
+  transition: background 140ms ease-out;
+}
+input[role="switch"]::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: translate 140ms ease-out;
+}
+input[role="switch"]:checked {
+  background: var(--primary);
+}
+input[role="switch"]:checked::after {
+  translate: 18px 0;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+#status {
+  margin: 12px 0 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#status:empty {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
 }

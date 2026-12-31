@@ -86,6 +86,14 @@ describe("durable handoff and browser fallback", () => {
       expect(f.cancel).not.toHaveBeenCalled();
     },
   );
+  it("keeps the browser entry of a file that finished during the handoff", async () => {
+    const f = fixture("ok");
+    f.api.downloads.search = async () => [{ ...item, state: "complete" }];
+    expect(
+      await intercept(f.api, item, defaults, false, async () => []),
+    ).toBe(true);
+    expect(f.cancel).not.toHaveBeenCalled();
+  });
   it("never captures bypass, incognito, or extension-created downloads", async () => {
     const f = fixture("ok");
     for (const [download, bypass] of [
@@ -119,5 +127,26 @@ describe("durable handoff and browser fallback", () => {
     await vi.advanceTimersByTimeAsync(9000);
     await assertion;
     expect(f.port.disconnect).toHaveBeenCalledOnce();
+  });
+  it("gives a capture time to start the closed app", async () => {
+    vi.useFakeTimers();
+    const f = fixture("ok");
+    f.port.postMessage = () => {};
+    let settled = false;
+    const promise = nativeRequest(f.api, {
+      version: 1,
+      id: crypto.randomUUID(),
+      operation: {
+        kind: "Capture",
+        value: { url: item.url, filename: null, sha256: null, headers: [] },
+      },
+    }).catch(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    await promise;
+    expect(settled).toBe(true);
   });
 });

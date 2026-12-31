@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-bench"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4646,7 +4646,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-browser-bridge"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rand 0.8.8",
  "serde",
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "axum-server",
@@ -4697,7 +4697,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-cloud"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -4722,7 +4722,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -4746,7 +4746,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-daemon"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -4786,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-daemon-api"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "futures",
@@ -4807,13 +4807,14 @@ dependencies = [
 
 [[package]]
 name = "okytes-desktop"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "futures",
  "minisign-verify",
  "okytes-browser-bridge",
  "okytes-core",
+ "okytes-daemon",
  "okytes-daemon-api",
  "okytes-desktop-service",
  "okytes-torrent-types",
@@ -4837,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-desktop-service"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4851,6 +4852,8 @@ dependencies = [
  "okytes-transport-http",
  "okytes-transport-media",
  "okytes-transport-torrent",
+ "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -4862,7 +4865,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-mcp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "okytes-core",
  "okytes-daemon-api",
@@ -4872,7 +4875,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-native-host"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "axum-server",
  "clap",
@@ -4892,7 +4895,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-persistence"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "libc",
@@ -4906,11 +4909,12 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "okytes-sdk"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "okytes-core",
  "okytes-daemon-api",
@@ -4923,7 +4927,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-test-support"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytes",
  "futures",
@@ -4947,7 +4951,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-torrent-types"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "okytes-core",
  "serde",
@@ -4957,7 +4961,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-transport-ftp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "async-stream",
  "bytes",
@@ -4982,7 +4986,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-transport-http"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -5001,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-transport-media"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aes 0.8.4",
  "async-stream",
@@ -5022,7 +5026,7 @@ dependencies = [
 
 [[package]]
 name = "okytes-transport-torrent"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "axum",

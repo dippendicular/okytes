@@ -167,7 +167,8 @@ pub struct JobRecord {
     #[serde(default)]
     #[schema(value_type=Option<String>, format=Uuid)]
     pub capture_id: Option<JobId>,
-    /// Requires memory-only browser session headers; fail after session loss.
+    /// Requires memory-only credentials (cookie, authorization or file login);
+    /// fail after session loss instead of asking the server without them.
     #[serde(default)]
     pub requires_session: bool,
     /// Use a sanitized server filename suggestion during the initial probe.

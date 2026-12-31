@@ -1,12 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   bytes,
+  displayPath,
+  duration,
+  timeLeft,
+  trackPace,
   type Action,
   type Connection,
   type Job,
   type Telemetry,
 } from "./api";
+import { FileButtons } from "./FileActions";
 
 // Live diagnostics poll at a fixed, modest rate; the engine samples connection
 // throughput itself, so nothing here depends on per-chunk events.
@@ -23,13 +28,6 @@ const mapStates: { key: MapState; label: string }[] = [
 ];
 type Range = { start: number; end: number; state: MapState };
 
-export function duration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "—";
-  const s = Math.ceil(seconds);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
 export const rate = (value: number | null | undefined) =>
   value === null || value === undefined ? "—" : `${bytes(value)}/s`;
 
@@ -45,6 +43,7 @@ export function useTelemetry(id: string) {
       api
         .telemetry(id)
         .then((value) => {
+          trackPace([value.job]);
           if (live) setTelemetry(value);
         })
         .catch((error: unknown) => {
@@ -296,32 +295,83 @@ export function DownloadDetails({
   const percent = job.total
     ? Math.min(100, (job.bytes / job.total) * 100)
     : null;
-  const remaining =
-    job.total !== null && job.speed > 0
-      ? (job.total - job.bytes) / job.speed
-      : null;
+  const running = ["Probing", "Downloading", "Verifying"].includes(job.state);
+  const took =
+    (Date.parse(job.updated_at) - Date.parse(job.created_at)) / 1000;
+  const average =
+    telemetry?.average_speed ??
+    (job.state === "Completed" && took >= 1 ? job.bytes / took : null);
   const strongEtag = !!job.etag && /^"/.test(job.etag);
   const resume = ["ftp", "ftps", "sftp"].includes(job.protocol)
     ? "Checked against remote size and modification time"
     : job.protocol.startsWith("hls+") || job.protocol.startsWith("dash+")
       ? "Checked against the VOD plan fingerprint"
       : job.protocol !== "http"
-        ? "Handled by the protocol's own resume rules"
+        ? "Yes — continues from what is already saved"
         : telemetry?.range_support === false
           ? "No — the server ignores byte ranges; an interruption restarts the file"
           : strongEtag
             ? "Yes — byte ranges with a strong ETag"
             : "Limited — no strong ETag, so resuming restarts from zero";
+  // Session values are gone after a restart. The saved record still tells some
+  // of them; a row that nothing is known about is left out.
+  const ranges =
+    telemetry?.range_support ?? (job.segments.length > 1 ? true : null);
   const verification =
-    telemetry === undefined
-      ? "—"
-      : telemetry.verified_bytes > 0
-        ? `${bytes(telemetry.verified_bytes)} hashed${telemetry.hash_expected ? " · matches the publisher SHA-256" : " · SHA-256 recorded"}`
-        : job.state === "Verifying"
-          ? "Hashing the completed file…"
-          : telemetry.hash_expected
-            ? "Pending — publisher SHA-256 is checked after transfer"
-            : "Pending — SHA-256 is computed after transfer";
+    telemetry && telemetry.verified_bytes > 0
+      ? `${bytes(telemetry.verified_bytes)} hashed${telemetry.hash_expected ? ", matches the publisher's SHA-256" : ", SHA-256 recorded"}`
+      : job.state === "Verifying"
+        ? "Hashing the completed file…"
+        : telemetry?.hash_expected
+          ? "The publisher's SHA-256 is checked after the download"
+          : null;
+  const stats: [string, string][] = [
+    job.state === "Completed"
+      ? ["Size", bytes(job.bytes)]
+      : [
+          "Downloaded",
+          `${bytes(job.bytes)} / ${job.total === null ? "unknown" : bytes(job.total)}`,
+        ],
+  ];
+  if (running)
+    stats.push(
+      ["Speed", rate(job.speed)],
+      ["Time left", timeLeft(job) ?? "Calculating…"],
+    );
+  if (job.state === "Completed") stats.push(["Took", duration(took)]);
+  if (average !== null) stats.push(["Average", rate(average)]);
+  if (telemetry?.peak_speed) stats.push(["Peak", rate(telemetry.peak_speed)]);
+  if (running)
+    stats.push([
+      "Connections",
+      String(telemetry ? connections.length : job.workers),
+    ]);
+  if (job.retries) stats.push(["Retries", String(job.retries)]);
+  const facts: [string, string][] = [];
+  if (job.response_status !== null)
+    facts.push([
+      "HTTP response",
+      `${job.response_status}${job.response_latency_ms === null ? "" : `, ${job.response_latency_ms.toFixed(0)} ms to headers`}`,
+    ]);
+  if (ranges !== null)
+    facts.push([
+      "Parallel download",
+      ranges
+        ? "Yes, the server sends separate parts"
+        : "No, the server sends one stream only",
+    ]);
+  if (job.segments.length > 1)
+    facts.push(["Parts", String(job.segments.length)]);
+  if (running && telemetry?.concurrency_limit)
+    facts.push([
+      "Connection limit",
+      `${telemetry.concurrency_limit}, adjusted while downloading`,
+    ]);
+  if (job.etag) facts.push(["ETag", job.etag]);
+  if (telemetry?.last_modified)
+    facts.push(["Last-Modified", telemetry.last_modified]);
+  if (verification) facts.push(["Verified", verification]);
+  if (job.error) facts.push(["Last error", job.error]);
 
   return (
     <div className="download-details">
@@ -363,6 +413,7 @@ export function DownloadDetails({
             )}
           </div>
         </div>
+        <FileButtons job={job} />
         <progress
           aria-label={`${job.name} progress`}
           value={
@@ -381,56 +432,24 @@ export function DownloadDetails({
           }
         />
         <div className="stat-grid">
-          <div>
-            <span>Downloaded</span>
-            <strong>
-              {bytes(job.bytes)} /{" "}
-              {job.total === null ? "unknown" : bytes(job.total)}
-            </strong>
-          </div>
-          <div>
-            <span>Speed</span>
-            <strong>
-              {job.state === "Downloading" ? rate(job.speed) : "—"}
-            </strong>
-          </div>
-          <div>
-            <span>Average · peak</span>
-            <strong>
-              {rate(telemetry?.average_speed)} · {rate(telemetry?.peak_speed)}
-            </strong>
-          </div>
-          <div>
-            <span>Time left</span>
-            <strong>
-              {job.state === "Completed"
-                ? "Done"
-                : remaining === null
-                  ? "—"
-                  : duration(remaining)}
-            </strong>
-          </div>
-          <div>
-            <span>Connections</span>
-            <strong>
-              {telemetry ? connections.length : job.workers}
-              {telemetry?.concurrency_limit
-                ? ` / ${telemetry.concurrency_limit} allowed`
-                : ""}
-            </strong>
-          </div>
-          <div>
-            <span>Retries</span>
-            <strong>{job.retries}</strong>
-          </div>
+          {stats.map(([label, value]) => (
+            <div key={label}>
+              <span>{label}</span>
+              <strong>{value}</strong>
+            </div>
+          ))}
         </div>
         <dl>
           <dt>Source</dt>
           <dd>{job.url.replace(/^(hls|dash)\+/, "")}</dd>
           <dt>Destination</dt>
-          <dd>{job.destination}</dd>
-          <dt>Resume</dt>
-          <dd>{resume}</dd>
+          <dd>{displayPath(job.destination)}</dd>
+          {job.state !== "Completed" && (
+            <>
+              <dt>Resume</dt>
+              <dd>{resume}</dd>
+            </>
+          )}
         </dl>
       </section>
       {job.protocol !== "torrent" && (
@@ -439,56 +458,32 @@ export function DownloadDetails({
             <h4>File map</h4>
             <SegmentMap job={job} connections={connections} />
           </section>
-          <section aria-label="Connection activity">
-            <h4>Connections</h4>
-            {unavailable ? (
-              <p className="muted">
-                Live connection activity is only available when Okytes runs its
-                own engine, not through an attached daemon.
-              </p>
-            ) : (
-              <Connections job={job} connections={connections} />
-            )}
-          </section>
-          <section aria-label="Diagnostics">
-            <h4>Diagnostics</h4>
-            <dl>
-              <dt>HTTP response</dt>
-              <dd>
-                {job.response_status ?? "Not sampled this session"}
-                {job.response_latency_ms !== null &&
-                  ` · ${job.response_latency_ms.toFixed(0)} ms to headers`}
-              </dd>
-              <dt>Range support</dt>
-              <dd>
-                {telemetry?.range_support === undefined ||
-                telemetry.range_support === null
-                  ? "Not probed this session"
-                  : telemetry.range_support
-                    ? "Yes — segmented transfer"
-                    : "No — single stream"}
-              </dd>
-              <dt>ETag</dt>
-              <dd>{job.etag ?? "None"}</dd>
-              <dt>Last-Modified</dt>
-              <dd>{telemetry?.last_modified ?? (telemetry ? "None" : "—")}</dd>
-              <dt>Concurrency</dt>
-              <dd>
-                {job.workers} worker task{job.workers === 1 ? "" : "s"}
-                {telemetry?.concurrency_limit
-                  ? ` · limit ${telemetry.concurrency_limit} (adaptive unless fixed)`
-                  : ""}{" "}
-                · {job.segments.length} segment
-                {job.segments.length === 1 ? "" : "s"}
-              </dd>
-              <dt>Total retries</dt>
-              <dd>{job.retries}</dd>
-              <dt>Last error</dt>
-              <dd className="error-details-text">{job.error ?? "None"}</dd>
-              <dt>Verified</dt>
-              <dd>{verification}</dd>
-            </dl>
-          </section>
+          {(running || job.state === "Queued") && job.protocol !== "video" && (
+            <section aria-label="Connection activity">
+              <h4>Connections</h4>
+              {unavailable ? (
+                <p className="muted">
+                  Live connection activity is only available when Okytes runs its
+                  own engine, not through an attached daemon.
+                </p>
+              ) : (
+                <Connections job={job} connections={connections} />
+              )}
+            </section>
+          )}
+          {facts.length > 0 && (
+            <section aria-label="Diagnostics">
+              <h4>Diagnostics</h4>
+              <dl>
+                {facts.map(([label, value]) => (
+                  <Fragment key={label}>
+                    <dt>{label}</dt>
+                    <dd>{value}</dd>
+                  </Fragment>
+                ))}
+              </dl>
+            </section>
+          )}
         </>
       )}
     </div>

@@ -1,7 +1,7 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { Updates } from "./Updates";
+import { UpdateNotice, Updates } from "./Updates";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 beforeEach(() => vi.mocked(invoke).mockReset());
@@ -23,4 +23,26 @@ it("makes no startup request and requires separate download and install actions"
   await waitFor(() =>
     expect(invoke).toHaveBeenCalledWith("install_update", { confirmed: true }),
   );
+});
+it("offers a release found by the automatic check and installs only on request", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ version: "0.3.0", notes: "" })
+      .mockResolvedValue(undefined);
+    render(<UpdateNotice />);
+    expect(invoke).not.toHaveBeenCalled();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(screen.getByText("Okytes 0.3.0 is available.")).toBeTruthy();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText("Update now"));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+      "check_update",
+      "download_update",
+      "install_update",
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

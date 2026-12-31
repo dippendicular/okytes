@@ -19,10 +19,10 @@ pub struct ResolvedMedia {
 /// policy, authentication, format selection, A/V merge planning and expiry
 /// refresh. They must return a manifest source suitable for `MediaTransport`.
 pub trait MediaResolver: Send + Sync {
-    fn resolve(
-        &self,
-        page_url: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<ResolvedMedia, TransportError>> + Send + '_>>;
+    fn resolve<'a>(
+        &'a self,
+        page_url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolvedMedia, TransportError>> + Send + 'a>>;
 }
 
 /// Built-in resolver for a user-supplied HLS or DASH manifest. This is the
@@ -38,10 +38,10 @@ impl ManifestResolver {
 }
 
 impl MediaResolver for ManifestResolver {
-    fn resolve(
-        &self,
-        page_url: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<ResolvedMedia, TransportError>> + Send + '_>> {
+    fn resolve<'a>(
+        &'a self,
+        page_url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolvedMedia, TransportError>> + Send + 'a>> {
         Box::pin(async move {
             let choices = self.media.inspect(page_url).await?;
             Ok(ResolvedMedia {

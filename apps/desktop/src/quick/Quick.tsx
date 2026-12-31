@@ -3,7 +3,7 @@ import {
   createQuick,
   type QuickPeerRequest,
 } from "../../../../dev-tools/sdk/packages/sdk-typescript/src/quick";
-import { bytes } from "../api";
+import { bytes, duration } from "../api";
 import type { components } from "../../../../dev-tools/sdk/packages/sdk-typescript/src/schema";
 
 type Snapshot = components["schemas"]["Snapshot"];
@@ -155,12 +155,12 @@ export function Quick() {
         <section aria-label="Authorize this browser">
           <h2>Connect this browser</h2>
           <p>
-            Pair each new or reloaded tab. Your queue stays with the daemon;
-            this page keeps its authorization proof only in memory.
+            Paste the pairing code shown in the Okytes app within two minutes.
+            With a separate daemon, run <code>okytes-cli quick</code> to get one.
           </p>
           <p>
-            Request a one-use pairing code from the trusted Okytes CLI. Enter it
-            here within two minutes. Keep your permanent daemon token private.
+            Each new or reloaded tab needs a new code, because this page keeps
+            its access only in memory.
           </p>
           <form
             onSubmit={(event) => {
@@ -395,7 +395,7 @@ export function Quick() {
                       ? " downloaded"
                       : ` / ${bytes(job.total)}`}
                     {job.speed > 0 &&
-                      ` · ${bytes(job.speed)}/s${job.total ? ` · ${Math.max(0, Math.ceil((job.total - job.bytes) / job.speed))}s remaining` : ""}`}
+                      ` · ${bytes(job.speed)}/s${job.total ? ` · ${duration(Math.max(0, job.total - job.bytes) / job.speed)} left` : ""}`}
                     {job.retries > 0 && ` · ${job.retries} retries`}
                   </p>
                   <progress

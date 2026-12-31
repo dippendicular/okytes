@@ -99,7 +99,14 @@ export const api = {
   list: (offset = 0) => invoke<Snapshot>("list", { offset }),
   get: (id: string) => invoke<Job>("get", { id }),
   telemetry: (id: string) => invoke<Telemetry>("telemetry", { id }),
+  openDownload: (id: string, how: "open" | "with" | "folder") =>
+    invoke<void>("open_download", { id, how }),
   openDetails: (id: string) => invoke<void>("open_details", { id }),
+  videoTools: () =>
+    invoke<import("../../../crates/core/bindings/VideoTools").VideoTools>(
+      "video_tools",
+    ),
+  installVideoTools: () => invoke<void>("install_video_tools"),
   ffmpegStatus: () => invoke<string | null>("ffmpeg_status"),
   planMerge: (parts: string[]) => invoke<void>("plan_merge", { parts }),
   expandPlaylist: (url: string) => invoke<string[]>("expand_playlist", { url }),
@@ -191,20 +198,112 @@ export const api = {
     }),
 };
 
+/** File types, in the order the filter lists them. */
+const types: [string, string][] = [
+  ["Video", "mp4 mkv webm mov avi m4v wmv flv mpg mpeg 3gp m2ts"],
+  ["Audio", "mp3 flac wav ogg m4a aac opus wma aiff mid"],
+  ["Subtitle", "srt ass ssa vtt sub"],
+  [
+    "Image",
+    "png jpg jpeg gif webp svg bmp tif tiff heic avif ico raw psd ai",
+  ],
+  ["Document", "pdf doc docx txt rtf odt md"],
+  ["Spreadsheet", "xls xlsx xlsm ods csv tsv"],
+  ["Presentation", "ppt pptx pps ppsx odp"],
+  ["Book", "epub mobi azw3 fb2 djvu cbz cbr"],
+  ["Archive", "zip rar 7z gz tar bz2 xz tgz zst cab"],
+  [
+    "Program",
+    "exe msi msix msixbundle appx apk xapk jar dmg pkg deb rpm appimage flatpak snap run iso img vhd vhdx vmdk ova",
+  ],
+  ["Font", "ttf otf woff woff2 ttc"],
+  [
+    "Code",
+    "js ts py rs c cpp h java go php html css json xml yaml yml toml sql sh ps1 ipynb",
+  ],
+  ["Torrent", "torrent"],
+];
+const typeOf = new Map(
+  types.flatMap(([type, extensions]) =>
+    extensions.split(" ").map((extension) => [extension, type]),
+  ),
+);
+export const categories = [...types.map(([type]) => type), "Other"];
+/** Keep in step with `organized_destination` in the desktop service. */
 export function category(name: string): string {
-  const ext = name.split(".").pop()?.toLowerCase() ?? "";
-  if (["mp4", "mkv", "webm", "mov"].includes(ext)) return "Video";
-  if (["mp3", "flac", "wav", "ogg"].includes(ext)) return "Audio";
-  if (["png", "jpg", "jpeg", "gif", "webp", "svg"].includes(ext))
-    return "Image";
-  if (["zip", "rar", "7z", "gz", "tar"].includes(ext)) return "Archive";
-  if (["pdf", "docx", "txt", "epub", "csv"].includes(ext)) return "Document";
-  return "Other";
+  return (
+    typeOf.get(/\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() ?? "") ?? "Other"
+  );
+}
+/** Without the `\\?\` form that canonical Windows paths have. */
+export function displayPath(path: string): string {
+  return path.replace(/^\\\\\?\\UNC\\/, "\\\\").replace(/^\\\\\?\\/, "");
+}
+const units: [string, number][] = [
+  ["y", 31_536_000],
+  ["mo", 2_592_000],
+  ["d", 86_400],
+  ["h", 3600],
+  ["m", 60],
+  ["s", 1],
+];
+/** "2h 13m 5s": the three largest units in use, with 30-day months. */
+export function duration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  let rest = Math.ceil(seconds);
+  const first = units.findIndex(([, size]) => rest >= size);
+  if (first < 0) return "0s";
+  const parts: string[] = [];
+  for (const [name, size] of units.slice(first, first + 3)) {
+    const count = Math.floor(rest / size);
+    rest %= size;
+    if (count) parts.push(`${count}${name}`);
+  }
+  return parts.join(" ");
+}
+// Time left follows a slower average than the shown speed: a short dip must not
+// turn 40 seconds into 10 minutes.
+const PACE_SECONDS = 10;
+const paces = new Map<string, { speed: number; at: number }>();
+/** Feed every fresh reading of a job; how often does not matter. */
+export function trackPace(jobs: Job[], now = Date.now()): void {
+  for (const job of jobs) {
+    if (job.state !== "Downloading") {
+      paces.delete(job.id);
+      continue;
+    }
+    const last = paces.get(job.id);
+    if (!last) {
+      if (job.speed > 0) paces.set(job.id, { speed: job.speed, at: now });
+      continue;
+    }
+    const weight = 1 - Math.exp(-(now - last.at) / 1000 / PACE_SECONDS);
+    paces.set(job.id, {
+      speed: last.speed + (job.speed - last.speed) * weight,
+      at: now,
+    });
+  }
+}
+export function timeLeft(job: Job): string | null {
+  const speed = paces.get(job.id)?.speed ?? 0;
+  if (job.state !== "Downloading" || job.total === null || speed < 1)
+    return null;
+  return duration(Math.max(0, job.total - job.bytes) / speed);
 }
 export function bytes(value: number): string {
   if (!Number.isFinite(value) || value < 0) return "—";
   const unit = Math.min(4, Math.floor(Math.log2(Math.max(1, value)) / 10));
   return `${(value / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KiB", "MiB", "GiB", "TiB"][unit]}`;
+}
+/** Whether a link opens a single YouTube video, as the app recognizes it. */
+export function isYouTube(link: string): boolean {
+  return /^https?:\/\/(?:youtu\.be\/|(?:(?:www|m|music)\.)?youtube\.com\/(?:watch\?(?:[^#\s]*&)?v=|shorts\/|live\/|embed\/))[\w-]{11}(?![\w-])/i.test(
+    link,
+  );
+}
+/** Name the wanted quality of a YouTube link: "1080p", "720p", "audio"… */
+export function withQuality(link: string, quality: string): string {
+  return isYouTube(link) ? `${link.replace(/#.*$/, "")}#${quality}` : link;
 }
 // Values of one [from-to] or [from-to:step] range; null when the bracket is
 // not a range (an IPv6 host, for example). Mirrors `okytes_core::batch`.

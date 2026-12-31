@@ -73,6 +73,10 @@ examples live in `apps/daemon`.
 
 ## Quick Download in a local browser
 
+In the desktop app, choose **Quick**: the app serves the page itself on a free
+loopback port and shows the code to paste. The rest of this section is for running
+Quick Download without the desktop app.
+
 The installed `okytes-daemon` companion serves Quick Download without an extension.
 All page assets are inside that executable; it needs no hosted site or CDN. Start
 it explicitly with an absolute profile and download folder, for example on Windows:
@@ -97,8 +101,8 @@ rejects remote mode and port zero. A phone's loopback address points to the phon
 Close an embedded desktop owner before starting a daemon on its profile. Attach
 the desktop and native host using `OKYTES_DAEMON_URL` and
 `OKYTES_DAEMON_TOKEN_FILE` as described in [the daemon guide](apps/daemon/README.md).
-The desktop/tray **Open Quick Download** action displays an approval code when
-attached to a Quick-enabled local daemon with a native admin credential. There is
+When the desktop is attached to a daemon, **Quick** displays an approval code only
+for a Quick-enabled local daemon with a native admin credential. There is
 no automatic owner takeover or anonymous recovery route.
 
 Portable ZIPs and `.run` installations place companions in `bin`. Native bundles

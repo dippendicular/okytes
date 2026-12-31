@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -80,10 +80,10 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 /// One in-flight request: its live byte ownership and the last record the
 /// store holds. The record lock orders a worker's checkpoints against a split
 /// of its tail; the scheduler only ever tries it, because workers make progress
-/// solely while the scheduler polls them.
+/// solely while the scheduler polls them, and keeps it until the split is saved.
 struct Flight {
     lease: Lease,
-    durable: tokio::sync::Mutex<SegmentRecord>,
+    durable: Arc<tokio::sync::Mutex<SegmentRecord>>,
 }
 /// Per-transfer counters written by workers and drained by the scheduler tick.
 #[derive(Default)]
@@ -291,54 +291,77 @@ impl Engine {
         sessions.insert(id, credentials.into_headers());
         Ok(())
     }
-    fn session_headers(&self, job: &JobRecord) -> EngineResult<Vec<(String, String)>> {
-        if !job.requires_session {
-            return Ok(vec![]);
+    /// Keep request headers in memory for one job. Only credentials make the job
+    /// depend on them; a job without credentials runs on when the table is full.
+    fn store_session(&self, id: JobId, headers: Vec<(String, String)>) -> EngineResult<()> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| EngineError::Config("session lock failed".into()))?;
+        if headers.is_empty() {
+            sessions.remove(&id);
+        } else if sessions.contains_key(&id) || sessions.len() < 128 {
+            sessions.insert(id, headers);
+        } else if has_credentials(&headers) {
+            return Err(EngineError::Config("browser session limit reached".into()));
         }
-        self.sessions
+        Ok(())
+    }
+    /// Continue a stopped HTTP job from a link handed over again, keeping its
+    /// durable bytes. The caller has matched the link to this job; every resumed
+    /// request still checks the stored remote identity.
+    pub async fn resume_from(
+        &self,
+        id: JobId,
+        url: Url,
+        headers: Vec<(String, String)>,
+    ) -> EngineResult<()> {
+        validate_session_headers(&url, &headers)?;
+        let mut job = self.status(id).await?;
+        if job.protocol != "http"
+            || !matches!(job.state, JobState::Paused | JobState::Failed)
+            || self.active.lock().map(|a| a.contains(&id)).unwrap_or(true)
+        {
+            return Err(EngineError::Config(
+                "only a stopped HTTP(S) download can be continued".into(),
+            ));
+        }
+        job.requires_session = has_credentials(&headers);
+        self.store_session(id, headers)?;
+        job.url = url;
+        job.error_message = None;
+        job.updated_at = Utc::now();
+        self.store.save_job(&job).await?;
+        self.resume(id).await
+    }
+    fn session_headers(&self, job: &JobRecord) -> EngineResult<Vec<(String, String)>> {
+        let stored = self
+            .sessions
             .lock()
             .map_err(|_| EngineError::Config("session lock failed".into()))?
             .get(&job.id)
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::Config(
-                    if matches!(job.protocol.as_str(), "ftp" | "ftps" | "sftp") {
-                        "File login expired; enter credentials again to resume"
-                    } else {
-                        "Browser session expired; capture this download again from the browser"
-                    }
-                    .into(),
-                )
-            })
+            .cloned();
+        if !job.requires_session {
+            // A user agent or referrer lost in a restart is not worth failing for.
+            return Ok(stored.unwrap_or_default());
+        }
+        stored.ok_or_else(|| {
+            EngineError::Config(
+                if matches!(job.protocol.as_str(), "ftp" | "ftps" | "sftp") {
+                    "File login expired; enter credentials again to resume"
+                } else {
+                    "Browser session expired; capture this download again from the browser"
+                }
+                .into(),
+            )
+        })
     }
     async fn add_request(
         &self,
         request: DownloadRequest,
         capture_id: Option<JobId>,
     ) -> EngineResult<JobId> {
-        if request.headers.len() > 16
-            || request
-                .headers
-                .iter()
-                .map(|(n, v)| n.len() + v.len())
-                .sum::<usize>()
-                > 32768
-            || request.headers.iter().any(|(name, value)| {
-                !(matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "cookie" | "authorization" | "referer" | "user-agent" | "accept"
-                ) || matches!(request.url.scheme(), "ftp" | "ftps" | "sftp")
-                    && matches!(
-                        name.as_str(),
-                        "okytes-user" | "okytes-password" | "okytes-host-key"
-                    ))
-                    || (!value.is_ascii()
-                        && !matches!(request.url.scheme(), "ftp" | "ftps" | "sftp"))
-                    || value.bytes().any(|b| b < 32 || b == 127)
-            })
-        {
-            return Err(EngineError::Config("invalid session headers".into()));
-        }
+        validate_session_headers(&request.url, &request.headers)?;
 
         if !self.transport.supports(request.url.scheme())
             || request.url.host_str().is_none()
@@ -375,17 +398,8 @@ impl Engine {
         );
         let output_path = resolve_conflict(&dir.join(name), request.conflict_strategy)?;
         let id = capture_id.unwrap_or_else(Uuid::new_v4);
-        let requires_session = !request.headers.is_empty();
-        if requires_session {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .map_err(|_| EngineError::Config("session lock failed".into()))?;
-            if sessions.len() >= 128 {
-                return Err(EngineError::Config("browser session limit reached".into()));
-            }
-            sessions.insert(id, request.headers);
-        }
+        let requires_session = has_credentials(&request.headers);
+        self.store_session(id, request.headers)?;
         let partial_path = dir.join(format!(".{id}.okytes.part"));
         let job = JobRecord {
             protocol: if matches!(request.url.scheme(), "http" | "https") {
@@ -428,6 +442,11 @@ impl Engine {
     /// never a resume checkpoint, and is discarded when its worker releases ownership.
     pub fn live_full_bytes(&self, id: JobId) -> Option<u64> {
         self.full_progress.lock().ok()?.get(&id).copied()
+    }
+    /// Bytes this session took from the network, also those not saved yet. The
+    /// shown speed uses this: saved bytes arrive in bursts of whole buffers.
+    pub fn received_bytes(&self, id: JobId) -> Option<u64> {
+        self.telemetry.received(id)
     }
     /// Sample display-only connection activity and session statistics.
     pub fn telemetry(
@@ -491,7 +510,10 @@ impl Engine {
     /// Execute a queued or crash-interrupted job with bounded admission.
     pub async fn execute_job(&self, id: JobId) -> EngineResult<()> {
         if !self.transport.supports(self.status(id).await?.url.scheme())
-            || self.status(id).await?.protocol == "torrent"
+            || matches!(
+                self.status(id).await?.protocol.as_str(),
+                "torrent" | "video"
+            )
         {
             return Err(EngineError::Config(
                 "job requires a different protocol executor".into(),
@@ -652,8 +674,7 @@ impl Engine {
             job.remote_identity.last_modified.is_some()
                 && job.remote_identity.content_length.is_some()
         } else {
-            job.remote_identity.if_range().is_some()
-                && job.remote_identity.content_length.is_some()
+            job.remote_identity.if_range().is_some() && job.remote_identity.content_length.is_some()
         };
         if durable > 0
             && (!resumable_identity || !job.remote_identity.is_compatible(&probe.remote_identity))
@@ -736,7 +757,8 @@ impl Engine {
                 };
                 validate_ranges(&ranges, size).map_err(EngineError::Scheduler)?;
                 let file = self.files.create(&job.partial_path).await?;
-                file.set_len(size)
+                self.files
+                    .reserve(&file, size)
                     .await
                     .map_err(|e| io(&job.partial_path, e))?;
                 file.sync_all()
@@ -786,6 +808,8 @@ impl Engine {
             let pulse = Pulse::default();
             let mut flights: HashMap<crate::types::SegmentId, Arc<Flight>> = HashMap::new();
             let mut workers = FuturesUnordered::new();
+            // Requests that ended while the loop below waited for storage.
+            let mut finished = VecDeque::new();
             let mut tuning =
                 crate::scheduler::AdaptiveConcurrency::new(self.config.max_segments_per_job);
             let mut ewma = EwmaThroughput::new(self.config.ewma_alpha);
@@ -797,7 +821,7 @@ impl Engine {
                 self.config.fixed_concurrency.unwrap_or(tuning.limit()),
                 0.0,
             );
-            while !pending.is_empty() || !workers.is_empty() {
+            while !pending.is_empty() || !workers.is_empty() || !finished.is_empty() {
                 let admission = self.config.fixed_concurrency.unwrap_or(tuning.limit());
                 // While a schedule window keeps the queue closed nothing new
                 // starts, but running requests are still polled so they can
@@ -808,7 +832,8 @@ impl Engine {
                     window = Instant::now();
                     pulse.received.store(0, Ordering::Relaxed);
                 }
-                let live = first_error.is_none() && self.running(id).await?;
+                let live = first_error.is_none()
+                    && alongside(self.running(id), &mut workers, &mut finished).await?;
                 if !live {
                     pending.clear();
                 }
@@ -818,7 +843,7 @@ impl Engine {
                 while live
                     && open
                     && probe.checkpoint_ranges.is_none()
-                    && workers.len() + pending.len() < admission
+                    && workers.len() + finished.len() + pending.len() < admission
                     && total_segments < segment_cap
                 {
                     let idle = pending
@@ -847,7 +872,7 @@ impl Engine {
                             };
                             original.end = left.end;
                             pending.push_back(original.clone());
-                            (original, right)
+                            (original, right, None)
                         }
                         (_, Some((_, victim))) => {
                             let Some(flight) = flights.get(&victim) else {
@@ -855,7 +880,7 @@ impl Engine {
                             };
                             // Its worker is committing a checkpoint; the next
                             // tick sees the settled record.
-                            let Ok(mut record) = flight.durable.try_lock() else {
+                            let Ok(mut record) = flight.durable.clone().try_lock_owned() else {
                                 break;
                             };
                             // The request stops at the new boundary by itself:
@@ -865,11 +890,13 @@ impl Engine {
                                 break;
                             };
                             record.end = right.start - 1;
-                            (record.clone(), right)
+                            (record.clone(), right, Some(record))
                         }
                         _ => break,
                     };
-                    let (original, right) = tail;
+                    // Holding the record keeps its worker from committing the
+                    // new end before the other half is saved.
+                    let (original, right, _held) = tail;
                     let stolen = SegmentRecord {
                         id: Uuid::new_v4(),
                         job_id: id,
@@ -879,9 +906,12 @@ impl Engine {
                         state: SegmentState::Pending,
                         last_checkpoint: Utc::now(),
                     };
-                    self.store
-                        .save_segments(&[original, stolen.clone()])
-                        .await?;
+                    alongside(
+                        self.store.save_segments(&[original, stolen.clone()]),
+                        &mut workers,
+                        &mut finished,
+                    )
+                    .await?;
                     pending.push_back(stolen);
                     total_segments += 1;
                 }
@@ -894,7 +924,7 @@ impl Engine {
                         ) + 1;
                         let flight = Arc::new(Flight {
                             lease: Lease::new(segment.current_offset(), stop, segment.end),
-                            durable: tokio::sync::Mutex::new(segment.clone()),
+                            durable: Arc::new(tokio::sync::Mutex::new(segment.clone())),
                         });
                         flights.insert(segment.id, flight.clone());
                         workers.push(self.quantum(&job, segment, flight, &pulse));
@@ -903,8 +933,14 @@ impl Engine {
                 // Wake on a finished request or on the clock, so admission,
                 // splitting and throughput sampling do not wait for a large
                 // request to end.
+                let ended = async {
+                    match finished.pop_front() {
+                        Some(result) => Some(result),
+                        None => workers.next().await,
+                    }
+                };
                 tokio::select! {
-                    Some(result) = workers.next() => match result {
+                    Some(result) = ended => match result {
                         Ok((mut segment, latency_ms)) => {
                             if let Some(flight) = flights.remove(&segment.id) {
                                 segment.end = flight.lease.end();
@@ -912,7 +948,7 @@ impl Engine {
                             tuning.health(0, latency_ms);
                             if segment.is_complete() {
                                 completed_segments += 1;
-                            } else if first_error.is_none() && self.running(id).await? {
+                            } else if first_error.is_none() {
                                 pending.push_back(segment);
                             }
                         }
@@ -1075,33 +1111,84 @@ impl Engine {
     }
     // `shared` is present for a resumable ranged request: bytes are reserved
     // through its lease and checkpointed. A full stream passes `None`.
+    //
+    // Receiving and saving run side by side. One buffer fills while another is
+    // written, synced and committed, so a slow disk does not pause the
+    // connection until it falls two whole buffers behind.
     async fn stream(
         &self,
         job: &JobRecord,
         segment: &mut SegmentRecord,
-        mut body: crate::transport::ByteStream,
+        body: crate::transport::ByteStream,
         end: Option<u64>,
         shared: Option<(&Flight, &Pulse)>,
         link: &crate::telemetry::LinkGuard<'_>,
     ) -> EngineResult<()> {
-        let buffer_limit = self.config.write_buffer_size.min(FLUSH_BYTES);
-        let mut pending = Vec::with_capacity(buffer_limit.min(256 * 1024));
         // One handle for the whole request instead of one open per checkpoint.
         let mut file = self.files.open(&job.partial_path).await?;
+        let (save, mut filled) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let stopped = AtomicBool::new(false);
+        let offset = segment.current_offset();
+        let receive = self.receive(job, offset, body, end, shared, link, &stopped, save);
+        let write = async {
+            while let Some(bytes) = filled.recv().await {
+                self.durable_checkpoint(&mut file, &job.partial_path, segment, &bytes, shared)
+                    .await?;
+            }
+            Ok(())
+        };
+        // Asking the store takes its turn behind other commits, so that must not
+        // hold up the body either.
+        let watch = async {
+            while self.running(job.id).await? {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            stopped.store(true, Ordering::Relaxed);
+            std::future::pending::<EngineResult<()>>().await
+        };
+        let failure = tokio::select! {
+            // Ends once everything received is saved, also before a pause, a
+            // split or a dropped connection: the next request continues there.
+            result = async { tokio::try_join!(receive, write) } => result?.0,
+            result = watch => return result,
+        };
+        match failure {
+            Some(source) => Err(EngineError::Transport {
+                job_id: job.id,
+                source: Box::new(source),
+            }),
+            None => Ok(()),
+        }
+    }
+    /// Read one body into buffers for the writer. Returns the transport failure
+    /// that ended it early, if any.
+    #[allow(clippy::too_many_arguments)]
+    async fn receive(
+        &self,
+        job: &JobRecord,
+        mut offset: u64,
+        mut body: crate::transport::ByteStream,
+        end: Option<u64>,
+        shared: Option<(&Flight, &Pulse)>,
+        link: &crate::telemetry::LinkGuard<'_>,
+        stopped: &AtomicBool,
+        save: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> EngineResult<Option<TransportError>> {
+        let buffer_limit = self.config.write_buffer_size.min(FLUSH_BYTES);
+        let mut pending = Vec::new();
         let mut flushed = Instant::now();
-        let mut control_check = Instant::now() - Duration::from_millis(100);
         // Only a resumable request is worth replacing when it goes silent.
         let stall =
             shared.map(|_| Duration::from_secs(self.config.read_timeout_secs.min(STALL_SECS)));
         let mut last_data = Instant::now();
         let mut failure = None;
-        let mut finished = false;
-        'body: loop {
-            if control_check.elapsed() >= Duration::from_millis(100) {
-                if !self.running(job.id).await? {
-                    break;
+        'body: while !stopped.load(Ordering::Relaxed) {
+            if !pending.is_empty() && flushed.elapsed() >= FLUSH_INTERVAL {
+                // Keep filling this buffer when the previous one still waits.
+                if let Ok(slot) = save.try_reserve() {
+                    slot.send(std::mem::take(&mut pending));
+                    flushed = Instant::now();
                 }
-                control_check = Instant::now();
             }
             let next = tokio::select! {
                 next = body.next() => next,
@@ -1112,23 +1199,15 @@ impl Engine {
                         });
                         break;
                     }
-                    if !pending.is_empty() && flushed.elapsed() >= FLUSH_INTERVAL {
-                        self.durable_checkpoint(
-                            &mut file,
-                            &job.partial_path,
-                            segment,
-                            &pending,
-                            shared,
-                        )
-                        .await?;
-                        pending.clear();
-                        flushed = Instant::now();
-                    }
                     continue;
                 }
             };
             let Some(chunk) = next else {
-                finished = true;
+                if end.is_some_and(|end| offset != end) {
+                    failure = Some(TransportError::DataCorruption {
+                        url: Box::new(job.url.clone()),
+                    });
+                }
                 break;
             };
             let chunk = match chunk {
@@ -1138,13 +1217,7 @@ impl Engine {
                     break;
                 }
             };
-            if end.is_some_and(|end| {
-                segment
-                    .current_offset()
-                    .saturating_add(pending.len() as u64)
-                    .saturating_add(chunk.len() as u64)
-                    > end
-            }) {
+            if end.is_some_and(|end| offset.saturating_add(chunk.len() as u64) > end) {
                 return Err(EngineError::Scheduler("body exceeded owned range".into()));
             }
             let mut incoming = chunk.as_ref();
@@ -1170,7 +1243,7 @@ impl Engine {
                     }
                     // A resumable request does not hold its connection through
                     // a closed schedule window; it continues from here later.
-                    if !self.running(job.id).await?
+                    if stopped.load(Ordering::Relaxed)
                         || (shared.is_some() && !self.queue_allowed()?)
                     {
                         break 'body;
@@ -1178,21 +1251,16 @@ impl Engine {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 };
                 pending.extend_from_slice(&incoming[..take]);
+                offset += take as u64;
                 link.received(take);
                 if let Some((_, pulse)) = shared {
                     pulse.received.fetch_add(take as u64, Ordering::Relaxed);
                 }
                 incoming = &incoming[take..];
-                if pending.len() == buffer_limit || flushed.elapsed() >= FLUSH_INTERVAL {
-                    self.durable_checkpoint(
-                        &mut file,
-                        &job.partial_path,
-                        segment,
-                        &pending,
-                        shared,
-                    )
-                    .await?;
-                    pending.clear();
+                if pending.len() == buffer_limit {
+                    if save.send(std::mem::take(&mut pending)).await.is_err() {
+                        break 'body;
+                    }
                     flushed = Instant::now();
                 }
             }
@@ -1201,27 +1269,11 @@ impl Engine {
                 break;
             }
         }
-        // Keep what arrived before a pause, a split or a dropped connection:
-        // the next request continues from here instead of fetching it again.
         if !pending.is_empty() {
-            self.durable_checkpoint(&mut file, &job.partial_path, segment, &pending, shared)
-                .await?;
+            // Fails only when the writer did, and its error is the one returned.
+            let _ = save.send(pending).await;
         }
-        if let Some(source) = failure {
-            return Err(EngineError::Transport {
-                job_id: job.id,
-                source: Box::new(source),
-            });
-        }
-        if finished && end.is_some_and(|end| segment.current_offset() != end) {
-            return Err(EngineError::Transport {
-                job_id: job.id,
-                source: Box::new(TransportError::DataCorruption {
-                    url: Box::new(job.url.clone()),
-                }),
-            });
-        }
-        Ok(())
+        Ok(failure)
     }
     /// Single ordering point: write → sync_data → checkpoint commit.
     async fn durable_checkpoint(
@@ -1350,6 +1402,7 @@ impl Engine {
         job.bytes_downloaded = job.total_size.unwrap_or(0);
         job.output_path = resolve_conflict(&job.output_path, job.conflict_strategy)?;
         job.verified_sha256 = Some(actual.clone());
+        self.files.settle(&job.partial_path).await;
         self.store.save_job(&job).await?;
         match job.conflict_strategy {
             ConflictStrategy::Overwrite => tokio::fs::rename(&job.partial_path, &job.output_path)
@@ -1377,6 +1430,38 @@ impl Engine {
         Ok(())
     }
 }
+/// Whether losing these headers means losing access. A user agent, referrer or
+/// accept header alone does not: the same file can be requested without them.
+fn has_credentials(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, _)| {
+        !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "referer" | "user-agent" | "accept"
+        )
+    })
+}
+fn validate_session_headers(url: &Url, headers: &[(String, String)]) -> EngineResult<()> {
+    let file = matches!(url.scheme(), "ftp" | "ftps" | "sftp");
+    let size: usize = headers.iter().map(|(n, v)| n.len() + v.len()).sum();
+    if headers.len() > 16
+        || size > 32768
+        || headers.iter().any(|(name, value)| {
+            !(matches!(
+                name.to_ascii_lowercase().as_str(),
+                "cookie" | "authorization" | "referer" | "user-agent" | "accept"
+            ) || file
+                && matches!(
+                    name.as_str(),
+                    "okytes-user" | "okytes-password" | "okytes-host-key"
+                ))
+                || (!value.is_ascii() && !file)
+                || value.bytes().any(|b| b < 32 || b == 127)
+        })
+    {
+        return Err(EngineError::Config("invalid session headers".into()));
+    }
+    Ok(())
+}
 fn retryable(error: &TransportError) -> bool {
     matches!(error,TransportError::Request {detail,..} if !detail.contains("identity") && !detail.contains("validator"))
         || matches!(
@@ -1386,6 +1471,23 @@ fn retryable(error: &TransportError) -> bool {
                 | TransportError::Io { .. }
                 | TransportError::DataCorruption { .. }
         )
+}
+
+/// Await a storage operation while the running requests keep receiving. Those
+/// that end meanwhile are queued for the scheduler.
+async fn alongside<T, W: futures::Stream + Unpin>(
+    operation: impl Future<Output = T>,
+    workers: &mut W,
+    finished: &mut VecDeque<W::Item>,
+) -> T {
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut operation => return result,
+            Some(ended) = workers.next() => finished.push_back(ended),
+        }
+    }
 }
 
 // Keep the durability barrier and commit in one independently fault-testable
@@ -1537,7 +1639,9 @@ impl DownloadService for Engine {
                 .load_job(id)
                 .await?
                 .ok_or(EngineError::JobNotFound(id))?;
-            if job.protocol != "torrent" && job.state != JobState::Completed {
+            if !matches!(job.protocol.as_str(), "torrent" | "video")
+                && job.state != JobState::Completed
+            {
                 job.bytes_downloaded = self
                     .store
                     .load_segments(id)

@@ -39,6 +39,20 @@ pub struct Torrent {
     pub headers: Vec<(String, String)>,
 }
 
+/// A site video chosen in the browser. The desktop accepts only sites it
+/// supports and fetches the page itself, without browser cookies.
+#[derive(Clone, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(export, export_to = "../../../extensions/shared/generated/")]
+pub struct Video {
+    /// HTTP(S) address of the video's page, without userinfo.
+    pub url: String,
+    /// Wanted height in pixels; zero means audio only.
+    pub height: u32,
+    /// Page title, used as a provisional name.
+    pub title: Option<String>,
+}
+
 /// Operations available to browser clients. No arbitrary queue/admin access.
 #[derive(Clone, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[serde(tag = "kind", content = "value", deny_unknown_fields)]
@@ -50,6 +64,8 @@ pub enum Operation {
     Capture(Capture),
     /// Add one browser-selected magnet to the torrent queue.
     Torrent(Torrent),
+    /// Add one site video in a chosen quality.
+    Video(Video),
 }
 
 /// Idempotency ID survives reconnects; protocol version is checked by Rust.
@@ -137,6 +153,25 @@ impl Request {
                 return Err("invalid_hash");
             }
             validate_headers(&capture.headers)?;
+        }
+        if let Operation::Video(video) = &self.operation {
+            let url = url::Url::parse(&video.url).map_err(|_| "invalid_url")?;
+            if video.url.len() > 8192
+                || !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.host_str().is_none()
+                || (video.height != 0 && !(100..=4320).contains(&video.height))
+            {
+                return Err("invalid_url");
+            }
+            if video
+                .title
+                .as_ref()
+                .is_some_and(|title| title.len() > 1000 || title.chars().any(char::is_control))
+            {
+                return Err("invalid_filename");
+            }
         }
         if let Operation::Torrent(torrent) = &self.operation {
             match (&torrent.magnet, &torrent.metainfo_url) {

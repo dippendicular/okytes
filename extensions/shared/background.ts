@@ -7,18 +7,30 @@ import {
   handoff,
   handoffTorrent,
   handoffTorrentUrl,
+  handoffVideo,
   intercept,
   nativeRequest,
   mediaSource,
+  videoName,
 } from "./capture";
 import { ownPage } from "./messages";
+import {
+  group,
+  variants,
+  youtube,
+  youtubeId,
+  type Found,
+  type Player,
+} from "./videos";
 
 // Sensitive state is bounded memory only. Worker suspension deliberately loses
 // it; automatic capture then uses available cookies/headers or browser fallback.
 const observed = new Map<string, { at: number; headers: [string, string][] }>();
 const bypass = new Map<string, number>();
-const candidates = new Map<number, string[]>();
-const announcedMedia = new Map<string, number>();
+// Manifests each tab requested, with the frame that plays them.
+const candidates = new Map<number, { url: string; frame: number }[]>();
+// Videos found per tab, shown on the toolbar icon.
+const counts = new Map<number, number>();
 // Duplicate suppression: URLs being handed off now, and URLs Okytes accepted
 // in the last few seconds through any path (context menu, popup, automatic).
 const inflight = new Set<string>();
@@ -45,16 +57,35 @@ function feedback(error: string | null, detail = ""): void {
   if (error) console.warn(`[okytes] ${error}${detail ? ` (${detail})` : ""}`);
   const action = api.action;
   if (!action) return;
-  clearTimeout(badgeTimer);
+  void api.tabs
+    .query({ active: true, currentWindow: true })
+    .catch(() => [] as Tab[])
+    .then(async ([tab]) => {
+      // A tab's own video count would cover a badge set for all tabs.
+      const tabId = tab?.id;
+      const scope = tabId === undefined ? {} : { tabId };
+      clearTimeout(badgeTimer);
+      badgeTimer = setTimeout(() => {
+        void action.setTitle({ title: "Okytes", ...scope }).catch(() => {});
+        if (tabId === undefined)
+          void action.setBadgeText({ text: "" }).catch(() => {});
+        else showCount(tabId);
+      }, 8000);
+      await action.setBadgeText({ text: error ? "!" : "✓", ...scope });
+      await action.setBadgeBackgroundColor({
+        color: error ? "#c62828" : "#2e7d32",
+        ...scope,
+      });
+      await action.setTitle({ title: `Okytes — ${message}`, ...scope });
+    })
+    .catch(() => {});
+}
+function showCount(tabId: number): void {
+  const count = counts.get(tabId) ?? 0;
   void Promise.all([
-    action.setBadgeText({ text: error ? "!" : "✓" }),
-    action.setBadgeBackgroundColor({ color: error ? "#c62828" : "#2e7d32" }),
-    action.setTitle({ title: `Okytes — ${message}` }),
+    api.action?.setBadgeText({ text: count ? String(count) : "", tabId }),
+    api.action?.setBadgeBackgroundColor({ color: "#0062d1", tabId }),
   ]).catch(() => {});
-  badgeTimer = setTimeout(() => {
-    void action.setBadgeText({ text: "" }).catch(() => {});
-    void action.setTitle({ title: "Okytes" }).catch(() => {});
-  }, 8000);
 }
 async function rules(): Promise<Rules> {
   const stored = await api.storage.local.get("rules");
@@ -97,6 +128,17 @@ async function sessionHeaders(url: string): Promise<[string, string][]> {
       result.push(["cookie", value]);
   }
   return result;
+}
+
+// Video hosts often require the embedding site. Like the browser's own default,
+// this names the origin only, never the page address.
+function withReferer(
+  headers: [string, string][],
+  page: string,
+): [string, string][] {
+  return headers.some(([name]) => name === "referer") || !validUrl(page)
+    ? headers
+    : [...headers, ["referer", `${new URL(page).origin}/`]];
 }
 
 async function automatic(item: DownloadItem): Promise<void> {
@@ -162,18 +204,6 @@ function isMediaRequest(url: string): boolean {
     return false;
   }
 }
-function announceMedia(url: string): void {
-  if ((announcedMedia.get(url) ?? 0) > Date.now()) return;
-  announcedMedia.set(url, Date.now() + 30000);
-  const action = api.action;
-  if (action)
-    void Promise.all([
-      action.setBadgeText({ text: "▶" }),
-      action.setBadgeBackgroundColor({ color: "#1565c0" }),
-      action.setTitle({ title: "Okytes — media detected; click to review" }),
-    ]).catch(() => {});
-  setTimeout(() => announcedMedia.delete(url), 30000);
-}
 api.downloads.onCreated.addListener((item) => {
   void automatic(item).catch(() => feedback("host_exited"));
 });
@@ -237,6 +267,11 @@ async function observe(): Promise<void> {
     }
     api.webRequest.onBeforeRequest.addListener(
       (request) => {
+        // A new document replaces the videos of the one before it.
+        if (request.type === "main_frame") {
+          candidates.delete(request.tabId);
+          counts.delete(request.tabId);
+        }
         if (
           request.tabId < 0 ||
           !validUrl(request.url) ||
@@ -246,10 +281,19 @@ async function observe(): Promise<void> {
         if (candidates.size >= 32 && !candidates.has(request.tabId))
           candidates.delete(candidates.keys().next().value ?? -1);
         const entries = candidates.get(request.tabId) ?? [];
-        if (!entries.includes(request.url) && entries.length < 32)
-          entries.push(request.url);
+        if (
+          !entries.some((entry) => entry.url === request.url) &&
+          entries.length < 32
+        )
+          entries.push({ url: request.url, frame: request.frameId });
         candidates.set(request.tabId, entries);
-        announceMedia(request.url);
+        void api.tabs
+          .sendMessage(
+            request.tabId,
+            { kind: "media_changed" },
+            { frameId: request.frameId },
+          )
+          .catch(() => {});
       },
       { urls: ["http://*/*", "https://*/*"] },
     );
@@ -275,9 +319,123 @@ async function collect(tab: Tab): Promise<string[]> {
     ...new Set(result.flatMap((value) => value.result).filter(validUrl)),
   ].slice(0, 100);
 }
+// Plain video files that play in the page. Players that assemble the video in
+// script (blob: sources) have no address of their own to download.
+async function playing(tabId: number, frame?: number): Promise<string[]> {
+  const result = await api.scripting.executeScript({
+    target:
+      frame === undefined ? { tabId, allFrames: true } : { tabId, frameIds: [frame] },
+    func: () =>
+      Array.from(document.querySelectorAll("video"))
+        // Skips thumbnails and hover previews.
+        .filter((video) => video.clientWidth >= 240 && video.clientHeight >= 135)
+        .slice(0, 16)
+        .map((video) => video.currentSrc),
+  });
+  return [...new Set(result.flatMap((value) => value.result ?? []))].filter(
+    validUrl,
+  );
+}
+// Only the page's own script world can see the player's list of qualities.
+async function player(tabId: number): Promise<Player | null> {
+  const [result] = await api.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    func: (): Player | null => {
+      interface Reply {
+        videoDetails?: { videoId?: unknown; title?: unknown };
+        streamingData?: {
+          adaptiveFormats?: { height?: unknown; contentLength?: unknown; mimeType?: unknown }[];
+        };
+      }
+      const wanted = /[?&]v=([\w-]{11})|\/(?:shorts|live|embed)\/([\w-]{11})/.exec(location.href);
+      for (const id of ["movie_player", "shorts-player"]) {
+        const element = document.getElementById(id) as
+          | (HTMLElement & { getPlayerResponse?: () => Reply })
+          | null;
+        const reply = element?.getPlayerResponse?.();
+        const video = String(reply?.videoDetails?.videoId ?? "");
+        if (!reply || video !== (wanted?.[1] ?? wanted?.[2])) continue;
+        return {
+          id: video,
+          title: String(reply.videoDetails?.title ?? ""),
+          formats: (reply.streamingData?.adaptiveFormats ?? [])
+            .slice(0, 200)
+            .map((format) => ({
+              height: Number(format.height ?? 0),
+              size: Number(format.contentLength ?? 0),
+              mime: String(format.mimeType ?? ""),
+            })),
+        };
+      }
+      return null;
+    },
+  });
+  return result?.result ?? null;
+}
+const masters = new Map<string, NonNullable<ReturnType<typeof variants>> | null>();
+async function inspectStream(url: string): Promise<void> {
+  if (masters.has(url) || !/\.m3u8$/i.test(new URL(url).pathname)) return;
+  if (masters.size >= 64) masters.delete(masters.keys().next().value ?? "");
+  try {
+    const response = await fetch(url, {
+      credentials: "include",
+      signal: AbortSignal.timeout(4000),
+    });
+    const text = response.ok ? await response.text() : "";
+    masters.set(url, text.length < 1048576 ? variants(text, response.url) : null);
+  } catch {
+    // The stream is still offered, without separate qualities.
+    masters.set(url, null);
+  }
+}
+/** The videos of a tab, or of one of its frames. */
+async function find(tab: Tab, frame?: number): Promise<Found[]> {
+  if (tab.id === undefined || tab.incognito || !tab.url || !validUrl(tab.url))
+    return [];
+  const id = youtubeId(tab.url);
+  if (id)
+    return frame
+      ? []
+      : [youtube(id, tab.title ?? "", await player(tab.id).catch(() => null))];
+  const streams = (candidates.get(tab.id) ?? [])
+    .filter((entry) => frame === undefined || entry.frame === frame)
+    .map((entry) => entry.url);
+  await Promise.all(streams.slice(0, 8).map(inspectStream));
+  const known = new Map(
+    streams.flatMap((url) => {
+      const list = masters.get(url);
+      return list ? [[url, list] as const] : [];
+    }),
+  );
+  const files = await playing(tab.id, frame).catch(() => []);
+  return group(tab.title ?? "", files.filter((url) => !streams.includes(url)), streams, known);
+}
+async function captureFound(
+  url: string,
+  height: number | null,
+  title: string,
+  page: string,
+): Promise<{ accepted: number; failed: number; errors: string[] }> {
+  if (height === null) return captureUrls([url], true, { url: page, title });
+  let code: string | null = null;
+  try {
+    const response = await handoffVideo(api, url, height, title);
+    if (!response.ok) code = response.error ?? "capture_rejected";
+  } catch (error) {
+    code = error instanceof BridgeError ? error.code : "invalid_url";
+  }
+  feedback(code, "video");
+  return {
+    accepted: code ? 0 : 1,
+    failed: code ? 1 : 0,
+    errors: code ? [describe(code)] : [],
+  };
+}
 async function captureUrls(
   urls: string[],
   media = false,
+  page?: { url: string; title: string },
 ): Promise<{ accepted: number; failed: number; errors: string[] }> {
   if (!urls.length || urls.length > 100 || urls.some((url) => !validUrl(url)))
     throw new Error("Use 1–100 HTTP/HTTPS links");
@@ -292,9 +450,11 @@ async function captureUrls(
           media && /\.(m3u8|mpd)(?:[?#]|$)/i.test(url)
             ? mediaSource(url)
             : url,
-        filename: null,
+        filename: page ? videoName(url, page.title) : null,
         sha256: null,
-        headers: await sessionHeaders(url),
+        headers: page
+          ? withReferer(await sessionHeaders(url), page.url)
+          : await sessionHeaders(url),
       });
       if (response.ok) {
         ok++;
@@ -339,7 +499,12 @@ async function captureTorrentUrl(source: string): Promise<boolean> {
     return false;
   }
 }
-async function message(value: unknown, tab?: Tab): Promise<unknown> {
+async function message(
+  value: unknown,
+  tab?: Tab,
+  frame = 0,
+  page = "",
+): Promise<unknown> {
   if (!value || typeof value !== "object") throw new Error("Invalid command");
   const input = value as Record<string, unknown>;
   if (
@@ -352,7 +517,33 @@ async function message(value: unknown, tab?: Tab): Promise<unknown> {
     bypass.set(input.url, Date.now() + 5000);
     return { ok: true };
   }
-  // Content scripts may only mark a bypass for their own tab. Queue management
+  const active = async () =>
+    (await api.tabs.query({ active: true, currentWindow: true }))[0] ?? {};
+  if (input.kind === "found") {
+    const target = tab ?? (await active());
+    const all = (await rules()).enabled ? await find(target) : [];
+    if (target.id !== undefined) {
+      if (counts.size >= 256) counts.delete(counts.keys().next().value ?? -1);
+      counts.set(target.id, all.length);
+      showCount(target.id);
+    }
+    return tab && all.length ? find(tab, frame) : all;
+  }
+  if (
+    input.kind === "capture_found" &&
+    !tab?.incognito &&
+    typeof input.url === "string" &&
+    typeof input.title === "string" &&
+    (input.height === null || typeof input.height === "number")
+  )
+    return captureFound(
+      input.url,
+      input.height,
+      input.title,
+      tab ? page : ((await active()).url ?? ""),
+    );
+  // Content scripts may only mark a bypass for their own tab, list that tab's
+  // videos, and send one after a click on the video button. Queue management
   // commands must originate from the extension's own pages, not a page script.
   if (tab) throw new Error("Command requires the extension popup");
   if (input.kind === "ping") {
@@ -361,35 +552,31 @@ async function message(value: unknown, tab?: Tab): Promise<unknown> {
       id: crypto.randomUUID(),
       operation: { kind: "Ping" },
     });
+    // Closed is a normal state: the next download starts the app.
+    if (response.error === "app_unavailable")
+      return { ...response, closed: true, error: null };
     return response.ok
       ? response
       : { ...response, error: describe(response.error) };
   }
   if (
-    (input.kind === "capture" || input.kind === "capture_media") &&
+    input.kind === "capture" &&
     Array.isArray(input.urls) &&
     input.urls.every((url) => typeof url === "string")
   )
-    return captureUrls(input.urls, input.kind === "capture_media");
-  const active = (
-    await api.tabs.query({ active: true, currentWindow: true })
-  )[0];
-  if (input.kind === "collect") return collect(active ?? {});
-  if (input.kind === "media") {
-    const links = await collect(active ?? {});
-    return [
-      ...new Set([
-        ...links.filter(isMediaRequest),
-        ...(candidates.get(active?.id ?? -1) ?? []),
-      ]),
-    ].slice(0, 32);
-  }
+    return captureUrls(input.urls, true);
+  if (input.kind === "collect") return collect(await active());
   throw new Error("Unknown command");
 }
 api.runtime.onMessage.addListener((value, sender, reply) => {
   if (sender.id !== api.runtime.id) return false;
   const privileged = ownPage(sender, api.runtime.id, api.runtime.getURL(""));
-  void message(value, privileged ? undefined : sender.tab)
+  void message(
+    value,
+    privileged ? undefined : sender.tab,
+    sender.frameId,
+    sender.url,
+  )
     .then(reply)
     .catch((error: unknown) =>
       reply({

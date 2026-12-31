@@ -221,6 +221,16 @@ pub async fn forward(directory: &Path, request: Request) -> io::Result<Response>
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "desktop bridge timeout"))?
 }
 
+/// Start a program that outlives this process and shares none of its streams.
+pub fn spawn_detached(command: &mut std::process::Command) -> io::Result<()> {
+    platform::spawn_detached(
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    )
+}
+
 struct Rate {
     start: Instant,
     count: u32,

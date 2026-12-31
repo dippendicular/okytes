@@ -12,6 +12,47 @@ mod updates;
 
 const CHROMIUM_EXTENSION_ID: &str = "lodlcbjagldkbkplgkhmhklfgpbgmpfb";
 
+/// Tell the user that Okytes took a browser download: a system notification,
+/// because the browser is in front, and a message in the window.
+async fn announce_captures(
+    app: tauri::AppHandle,
+    session: Arc<dyn AppService>,
+    mut captures: tokio::sync::broadcast::Receiver<okytes_desktop_service::Captured>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let capture = match captures.recv().await {
+            Ok(capture) => capture,
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        let Ok(job) = session.get(capture.id).await else {
+            continue;
+        };
+        let _ = app.emit(
+            "captured",
+            serde_json::json!({ "id": job.id, "name": job.name, "continued": capture.continued }),
+        );
+        if !session.settings().await.is_ok_and(|s| s.notifications) {
+            continue;
+        }
+        let title = if capture.continued {
+            "Download continued"
+        } else {
+            "Download added"
+        };
+        if let Err(error) = app
+            .notification()
+            .builder()
+            .title(title)
+            .body(job.name)
+            .show()
+        {
+            tracing::warn!(%error, "capture notification could not be delivered");
+        }
+    }
+}
+
 fn register_native_host() -> Result<(), Box<dyn std::error::Error>> {
     let executable = std::env::current_exe()?;
     let directory = executable
@@ -182,13 +223,39 @@ async fn peer_decide(
 }
 
 type Service = Arc<dyn AppService>;
+/// The Quick Download page of an app that owns its queue. It opens a loopback
+/// port only once the user asks for the page, then keeps it until exit.
+struct EmbeddedQuick {
+    session: Arc<Session>,
+    directory: std::path::PathBuf,
+    api: tokio::sync::OnceCell<Arc<okytes_daemon::server::Api>>,
+}
+impl EmbeddedQuick {
+    async fn pair(&self) -> std::io::Result<okytes_daemon_api::contract::QuickPairing> {
+        self.api
+            .get_or_try_init(|| {
+                okytes_daemon::embedded::quick(self.session.clone(), &self.directory)
+            })
+            .await?
+            .quick
+            .code()
+            .await
+    }
+}
 #[tauri::command]
-async fn open_quick() -> Result<okytes_daemon_api::contract::QuickPairing, String> {
-    let client = okytes_daemon_api::Client::from_environment()
-        .map_err(|_| "Invalid daemon configuration".to_owned())?
-        .ok_or_else(|| {
-            "Start the daemon with --quick and attach the desktop to it first".to_owned()
-        })?;
+async fn open_quick(
+    app: tauri::AppHandle,
+) -> Result<okytes_daemon_api::contract::QuickPairing, String> {
+    if let Some(quick) = app.try_state::<EmbeddedQuick>() {
+        let pairing = quick
+            .pair()
+            .await
+            .map_err(|error| format!("Quick Download could not start: {error}"))?;
+        okytes_daemon_api::open_quick(&pairing.url)
+            .map_err(|_| "Could not open the local page".to_owned())?;
+        return Ok(pairing);
+    }
+    let client = daemon_client()?;
     let pairing = client.quick_pair().await.map_err(|_| "Quick Download unavailable; enable --quick on your local daemon and use an admin-scoped native credential".to_owned())?;
     okytes_daemon_api::open_quick(&pairing.url)
         .map_err(|_| "Could not open the local page".to_owned())?;
@@ -289,6 +356,19 @@ fn cloud_unpair(cloud: State<'_, Arc<cloud::Cloud>>) -> Result<(), String> {
     cloud.unpair()
 }
 #[tauri::command]
+async fn video_tools(
+    service: State<'_, Service>,
+) -> Result<okytes_core::desktop::VideoTools, String> {
+    service.video_tools().await.map_err(|e| e.to_string())
+}
+#[tauri::command]
+async fn install_video_tools(service: State<'_, Service>) -> Result<(), String> {
+    service
+        .install_video_tools()
+        .await
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
 async fn ffmpeg_status() -> Option<String> {
     merge::ffmpeg_version().await
 }
@@ -301,7 +381,10 @@ async fn plan_merge(
 }
 #[tauri::command]
 async fn expand_playlist(service: State<'_, Service>, url: String) -> Result<Vec<String>, String> {
-    service.expand_playlist(url).await.map_err(|e| e.to_string())
+    service
+        .expand_playlist(url)
+        .await
+        .map_err(|e| e.to_string())
 }
 #[tauri::command]
 async fn crawl(
@@ -339,19 +422,79 @@ async fn open_details(app: tauri::AppHandle, id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Launch the platform opener for a completed file or its folder.
+/// Open the main window at a size that suits its screen instead of a fixed one.
+fn fit_to_screen(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) else {
+        return Ok(());
+    };
+    let screen = monitor.size().to_logical::<f64>(monitor.scale_factor());
+    window.set_size(tauri::LogicalSize::new(
+        (screen.width * 0.68).clamp(640.0, 1200.0),
+        (screen.height * 0.76).clamp(480.0, 780.0),
+    ))?;
+    window.center()
+}
+
+/// Explorer and other programs reject the `\\?\` form of canonical paths.
+fn plain(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}").into();
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).into()
+}
+/// Open a finished download, choose a program for it, or show it in its folder.
+#[tauri::command]
+async fn open_download(
+    service: State<'_, Service>,
+    id: String,
+    how: String,
+) -> Result<(), String> {
+    let job = service.get(id).await.map_err(|e| e.to_string())?;
+    let path = plain(std::path::Path::new(&job.destination));
+    if !path.exists() {
+        return Err("The file is no longer there. It was moved, renamed or deleted.".to_owned());
+    }
+    match how.as_str() {
+        "open" | "folder" => launch(&path, how == "folder"),
+        #[cfg(target_os = "windows")]
+        "with" => {
+            use std::os::windows::process::CommandExt;
+            // This entry point takes the rest of the line as the path, unquoted.
+            std::process::Command::new("rundll32.exe")
+                .raw_arg("shell32.dll,OpenAs_RunDLL ")
+                .raw_arg(&path)
+                .spawn()
+                .map(|_| ())
+        }
+        _ => return Err("This action is not available here.".to_owned()),
+    }
+    .map_err(|_| "The file could not be opened.".to_owned())
+}
 fn reveal(path: &std::path::Path, folder: bool) {
+    if let Err(error) = launch(&plain(path), folder) {
+        tracing::warn!(%error, "completion action could not open the download");
+    }
+}
+
+/// Launch the platform opener for a completed file or its folder.
+fn launch(path: &std::path::Path, folder: bool) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     let result = if folder {
+        use std::os::windows::process::CommandExt;
+        // Explorer needs the quotes around the path only, not the whole option.
         std::process::Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format!("/select,\"{}\"", path.display()))
             .spawn()
     } else {
         std::process::Command::new("explorer.exe").arg(path).spawn()
     };
     #[cfg(target_os = "macos")]
     let result = if folder {
-        std::process::Command::new("open").arg("-R").arg(path).spawn()
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn()
     } else {
         std::process::Command::new("open").arg(path).spawn()
     };
@@ -363,9 +506,7 @@ fn reveal(path: &std::path::Path, folder: bool) {
             path
         })
         .spawn();
-    if let Err(error) = result {
-        tracing::warn!(%error, "completion action could not open the download");
-    }
+    result.map(|_| ())
 }
 
 #[tauri::command]
@@ -476,10 +617,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             get,
             telemetry,
             open_details,
+            open_download,
             inspect_zip,
             crawl,
             expand_playlist,
             ffmpeg_status,
+            video_tools,
+            install_video_tools,
             plan_merge,
             cloud_status,
             storage_status,
@@ -517,6 +661,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             updates::install_update
         ])
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = fit_to_screen(&window) {
+                    tracing::warn!(%error, "window could not be fitted to the screen");
+                }
+            }
             let directory = std::env::var_os("OKYTES_DATA_DIR").map(std::path::PathBuf::from).unwrap_or(app.path().app_data_dir()?);
             if !directory.is_absolute() {return Err("OKYTES_DATA_DIR must be absolute".into());}
             std::fs::create_dir_all(&directory)?;
@@ -539,6 +688,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &directory.join("okytes.db"),
                 &destination,
             ))?;
+            // Subscribed before the listener opens, so the capture that launched
+            // the app is announced too.
+            tauri::async_runtime::spawn(announce_captures(
+                app.handle().clone(),
+                session.clone(),
+                session.captures(),
+            ));
             // Registration provisions the per-user token before this listener is
             // opened. The listener owns a service reference, never a host process.
             if directory.join("browser-token.json").exists() {
@@ -548,6 +704,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Err(_) => tracing::warn!("browser bridge could not start; browser downloads remain available"),
                 }
             }
+            app.manage(EmbeddedQuick {
+                session: session.clone(),
+                directory: directory.clone(),
+                api: tokio::sync::OnceCell::new(),
+            });
             // Cloud sync needs the embedded queue owner for idempotent capture.
             tauri::async_runtime::spawn(cloud.clone().run(session.clone()));
             session

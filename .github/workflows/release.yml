@@ -192,6 +192,10 @@ jobs:
           cargo metadata --locked --format-version 1 > cargo-metadata.json
           pnpm --dir apps/desktop licenses list --prod --json > frontend-licenses.json
           node packaging/notices.mjs cargo-metadata.json frontend-licenses.json apps/desktop/src-tauri/third-party-notices
+      - name: Bundle the video tools
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node packaging/video-tools.mjs "$TARGET"
       - name: Configure candidate
         shell: bash
         env:

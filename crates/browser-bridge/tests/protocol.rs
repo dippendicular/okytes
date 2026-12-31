@@ -81,6 +81,19 @@ fn validation_blocks_paths_credentials_reserved_headers_and_versions() {
         headers: vec![("accept".into(), "application/x-bittorrent".into())],
     });
     assert!(request.validate().is_ok());
+    for (url, height, valid) in [
+        ("https://www.youtube.com/watch?v=aqz-KE-bpKQ", 1080, true),
+        ("https://www.youtube.com/watch?v=aqz-KE-bpKQ", 0, true),
+        ("https://www.youtube.com/watch?v=aqz-KE-bpKQ", 9999, false),
+        ("file:///etc/passwd", 720, false),
+    ] {
+        request.operation = Operation::Video(okytes_browser_bridge::protocol::Video {
+            url: url.into(),
+            height,
+            title: Some("A title".into()),
+        });
+        assert_eq!(request.validate().is_ok(), valid, "{url} {height}");
+    }
 }
 
 #[tokio::test]

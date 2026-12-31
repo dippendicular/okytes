@@ -21,5 +21,8 @@ tokio = { workspace = true, features = ["full"] }
 tempfile.workspace = true
 proptest.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -14,6 +14,16 @@ function detailsId(): string | null {
     return null;
   }
 }
+// The browser's own menu (Refresh, Print…) has no place in the app, except for
+// editing and copying text.
+document.addEventListener("contextmenu", (event) => {
+  const target = event.target as HTMLElement;
+  if (
+    !target.closest("input, textarea, [contenteditable]") &&
+    !getSelection()?.toString()
+  )
+    event.preventDefault();
+});
 const root = document.getElementById("root");
 const id = detailsId();
 if (root)

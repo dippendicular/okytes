@@ -2,14 +2,16 @@ import { useEffect, useState } from "react";
 import {
   api,
   bytes,
+  timeLeft,
+  trackPace,
   type Job,
   type Settings,
   type StorageProvider,
 } from "./api";
+import { FileButtons } from "./FileActions";
 import {
   Connections,
   SegmentMap,
-  duration,
   rate,
   useTelemetry,
 } from "./Details";
@@ -70,10 +72,6 @@ function StatusTab({
   const [link, setLink] = useState("");
   const connections = telemetry?.connections ?? [];
   const percent = job.total ? (job.bytes / job.total) * 100 : null;
-  const remaining =
-    job.total !== null && job.speed > 0
-      ? (job.total - job.bytes) / job.speed
-      : null;
   const resume =
     telemetry?.range_support === false
       ? "No"
@@ -115,9 +113,7 @@ function StatusTab({
         <dd>
           {job.state === "Completed"
             ? "Done"
-            : remaining === null
-              ? "—"
-              : duration(remaining)}
+            : (timeLeft(job) ?? "—")}
         </dd>
         <dt>Resume capability</dt>
         <dd>{resume}</dd>
@@ -144,6 +140,7 @@ function StatusTab({
           {error}
         </p>
       )}
+      <FileButtons job={job} />
       <div className="dw-buttons">
         <button onClick={() => setDetails(!details)}>
           {details ? "<< Hide details" : "Show details >>"}
@@ -438,7 +435,10 @@ export function DetailsWindow({ id }: { id: string }) {
     const poll = () =>
       void api
         .get(id)
-        .then((job) => live && setListed(job))
+        .then((job) => {
+          trackPace([job]);
+          if (live) setListed(job);
+        })
         .catch((e: unknown) => live && setError(friendly(e)));
     poll();
     const timer = setInterval(poll, 500);

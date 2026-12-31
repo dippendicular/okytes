@@ -151,6 +151,12 @@ impl Quick {
         }
         Some((browser.token.clone(), browser.csrf.clone()))
     }
+    /// Issue a code to a trusted caller in this process.
+    pub async fn code(&self) -> io::Result<Pairing> {
+        self.pair()
+            .await
+            .map_err(|_| io::Error::other("too many pairing codes; try again in two minutes"))
+    }
     pub(crate) async fn pair(&self) -> Result<Pairing, Response> {
         let origin = self
             .origin

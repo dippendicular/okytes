@@ -1,10 +1,24 @@
 //! Browser-spawned bridge. stdout is exclusively native-messaging frames.
 use okytes_browser_bridge::{
     forward,
-    protocol::{Request, Response},
+    protocol::{Operation, Request, Response},
     read_frame, write_frame,
 };
 mod install;
+mod launch;
+
+/// Forward one request, starting the desktop app first when it is closed. A
+/// ping only reports the state: opening the popup must not open the app.
+async fn deliver(directory: &std::path::Path, request: Request) -> std::io::Result<Response> {
+    let ping = matches!(request.operation, Operation::Ping);
+    match forward(directory, request.clone()).await {
+        Err(error) if !ping && launch::closed(&error) => {
+            launch::start(directory).map_err(|_| std::io::ErrorKind::NotConnected)?;
+            launch::when_ready(|| forward(directory, request.clone())).await
+        }
+        result => result,
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -49,11 +63,14 @@ async fn main() {
                     .capture(request)
                     .await
                     .map_err(|_| std::io::Error::other("daemon unavailable")),
-                Ok(None) => forward(&directory, request).await,
+                Ok(None) => deliver(&directory, request).await,
                 Err(_) => Err(std::io::Error::other("invalid daemon configuration")),
             };
             match result {
                 Ok(response) => response,
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+                    Response::reply(id, Err("launch_failed".into()))
+                }
                 Err(_) => Response::reply(id, Err("app_unavailable".into())),
             }
         };

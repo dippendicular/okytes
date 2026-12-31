@@ -5,8 +5,34 @@ or Security entries. Release automation requires an exact matching section.
 
 ## [Unreleased]
 
+## [0.0.3]
+
+The third test release. Coming from 0.0.2, download and install it once by hand;
+later releases can be installed from inside the app.
+
 ### Added
 
+- Okytes looks for a new release once a day and offers **Update now**, which
+  downloads, verifies, installs and restarts. It can be turned off in Settings;
+  nothing is installed without that click.
+- A browser download opens Okytes when it is closed, then is handed over.
+- The extension lists the videos on a page with their qualities and shows their
+  number on its icon: plain files, HLS/DASH streams and YouTube. A button on the
+  video itself is optional.
+- YouTube videos and audio, from the extension or a pasted link, as one queue
+  entry with pause and resume. They use yt-dlp, Deno and FFmpeg, which the
+  Windows x64 app includes. Okytes keeps yt-dlp up to date and checks its
+  SHA-256. Merging media tracks uses the included FFmpeg too.
+- Finished downloads: **Open**, **Open with…** (Windows) and **Open file
+  location**, in the details and in a menu on right click. The menu also has
+  pause, resume, copy link and remove.
+- More file types for the filter and the automatic folders: subtitles,
+  spreadsheets, presentations, books, fonts, code and torrents. Disk images such
+  as ISO files now count as programs.
+- A notification, and a message in the window, when a browser download is added
+  or continues an earlier one. The notification follows the existing setting.
+- Quick Download works from the desktop app itself, without a separate daemon.
+  The pairing code has a Copy button.
 - Batch patterns: a link such as `https://host/file[001-100].zip` adds the
   whole series. `[1-20]`, zero-padded `[001-100]`, stepped `[0-100:10]` and
   `[a-f]` ranges are supported, up to 100 links per import.
@@ -21,6 +47,23 @@ or Security entries. Release automation requires an exact matching section.
 
 ### Changed
 
+- The same link continues its paused or failed download instead of adding a
+  second one, also when only the link's query changed. The server's file
+  identity (ETag or date, and length) must match.
+- Only downloads that used cookies or a login need the browser again after a
+  restart. A referrer or user agent alone no longer counts as a login.
+- Connections grow while they add speed: a download starts with up to 4 and
+  keeps probing for more. Up to 12 connections per server (was 8).
+- New icon-based desktop window and extension popup, with a file-type icon on
+  every download.
+- The window opens at a size that suits the screen and can be made smaller.
+- A connection keeps receiving while its last buffer is being saved, and waiting
+  for the database no longer pauses the other connections.
+- Speed is measured on received data over three seconds, and the time left on a
+  slower average, so neither jumps any more.
+- Download details leave out what is not known instead of "Not probed".
+- Remaining and elapsed time use years, months, days, hours, minutes and
+  seconds instead of seconds only.
 - Faster writes on fast links: a connection commits every 2 MiB or once per
   second, whichever comes first, instead of syncing and checkpointing every
   256 KiB, and keeps one file handle per request. Verification reads in 1 MiB
@@ -38,9 +81,10 @@ or Security entries. Release automation requires an exact matching section.
 
 ### Fixed
 
+- Windows: large downloads no longer freeze for seconds while the system fills
+  the unwritten start of the file with zeros.
 - A finished download no longer fails to publish on drives without hard
   links (exFAT, FAT32 and some network shares).
-
 - Dynamic segmentation now also splits a range that is being downloaded: a free
   connection takes the unreserved second half of the largest unfinished range,
   and the running request stops at the new boundary. Connections are added and

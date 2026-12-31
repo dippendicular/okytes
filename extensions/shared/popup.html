@@ -6,23 +6,41 @@
     <link rel="icon" href="icons/32.png" />
     <link rel="stylesheet" href="style.css" />
   </head>
-  <body>
-    <div class="brand"><img src="brand/okytes_logo_transperant.png" alt="Okytes" /></div>
-    <p id="status" role="status">Checking desktop connection…</p>
-    <label class="toggle"
-      ><input id="auto" type="checkbox" /> Send browser downloads to Okytes
-      automatically</label
-    >
-    <p id="auto-hint" class="hint"></p>
-    <label for="urls">Download links</label
-    ><textarea id="urls" rows="6" placeholder="One link per line"></textarea>
-    <button id="send">Send to Okytes</button
-    ><button id="collect">Collect page links</button>
-    <button id="media">Detect media manifests</button
-    ><button id="settings">Settings</button>
-    <p>
-      Review detected manifests before sending. Okytes supports VOD and refuses DRM and unsupported formats.
-    </p>
+  <body class="popup">
+    <header>
+      <img src="icons/128.png" alt="" width="36" height="36" />
+      <div>
+        <h1>Okytes</h1>
+        <p id="connection" role="status">Checking connection…</p>
+      </div>
+      <button id="settings" class="icon" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+      </button>
+    </header>
+    <label class="switch-row" for="auto">
+      <span>
+        <strong>Capture downloads</strong>
+        <span id="auto-hint" class="hint"></span>
+      </span>
+      <input id="auto" type="checkbox" role="switch" aria-label="Capture downloads" aria-describedby="auto-hint" />
+    </label>
+    <section id="videos" hidden aria-labelledby="videos-title">
+      <h2 id="videos-title" class="field-label">Videos on this page</h2>
+      <div id="found"></div>
+    </section>
+    <label for="urls" class="field-label">Links</label>
+    <textarea id="urls" rows="3" placeholder="One link per line"></textarea>
+    <div class="tools">
+      <button id="collect" title="Fill the box with every link on this page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
+        Page links
+      </button>
+    </div>
+    <button id="send" class="primary">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg>
+      Send to Okytes
+    </button>
+    <p id="status" role="status"></p>
     <script src="popup.js"></script>
   </body>
 </html>

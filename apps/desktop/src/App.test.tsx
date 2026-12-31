@@ -2,7 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import axe from "axe-core";
 import { App } from "./App";
-import { api, bytes, category, parseUrls } from "./api";
+import {
+  api,
+  bytes,
+  category,
+  displayPath,
+  duration,
+  parseUrls,
+  timeLeft,
+  trackPace,
+  type Job,
+} from "./api";
 
 vi.mock("./api", async (original) => {
   const actual = await original<typeof import("./api")>();
@@ -110,7 +120,7 @@ describe("download dashboard", () => {
   });
   it("main view has labels and no axe violations", async () => {
     const { container } = render(<App />);
-    await screen.findByText("Your downloads belong here");
+    await screen.findByText("No downloads yet");
     const results = await axe.run(container, {
       rules: { "color-contrast": { enabled: false } },
     });
@@ -118,7 +128,7 @@ describe("download dashboard", () => {
   });
   it("add dialog submits validated batch shape to the real bridge", async () => {
     render(<App />);
-    fireEvent.click(screen.getByText("＋ Add downloads"));
+    fireEvent.click(screen.getByRole("button", { name: "Add downloads" }));
     fireEvent.change(screen.getByLabelText("URLs"), {
       target: { value: "https://example.com/a.zip\nhttps://example.com/b.zip" },
     });
@@ -134,16 +144,38 @@ describe("download dashboard", () => {
   });
   it("settings and shortcut dialogs pass accessibility checks", async () => {
     render(<App />);
-    await screen.findByText("Your downloads belong here");
-    fireEvent.click(screen.getByText("Settings"));
+    await screen.findByText("No downloads yet");
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     const results = await axe.run(document.body, {
       rules: { "color-contrast": { enabled: false } },
     });
     expect(results.violations).toEqual([]);
   });
 });
+it("keeps the time left steady through a short dip in speed", () => {
+  const job = {
+    id: "pace",
+    state: "Downloading",
+    total: 100_000_000,
+    bytes: 0,
+    speed: 1_000_000,
+  } as Job;
+  trackPace([job], 0);
+  expect(timeLeft(job)).toBe("1m 40s");
+  trackPace([{ ...job, speed: 0 }], 1000);
+  expect(timeLeft(job)).toBe("1m 51s");
+  expect(timeLeft({ ...job, state: "Paused" })).toBeNull();
+});
 it("formatting, categories and batch limits", () => {
   expect(bytes(1024)).toBe("1.0 KiB");
+  expect(duration(474)).toBe("7m 54s");
+  expect(duration(0)).toBe("0s");
+  expect(duration(3 * 86400 + 60)).toBe("3d 1m");
+  expect(duration(31_536_000 + 5 * 86400)).toBe("1y 5d");
+  expect(category("ubuntu.iso")).toBe("Program");
+  expect(category("budget.XLSX")).toBe("Spreadsheet");
+  expect(category("README")).toBe("Other");
+  expect(displayPath("\\\\?\\C:\\a.mp4")).toBe("C:\\a.mp4");
   expect(category("archive.zip")).toBe("Archive");
   expect(parseUrls("https://example.com\n")).toEqual(["https://example.com"]);
   expect(() => parseUrls("x ".repeat(101))).toThrow();

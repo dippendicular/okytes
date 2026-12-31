@@ -60,7 +60,74 @@ impl LocalFiles {
         })
     }
 }
+/// NTFS zero-fills everything before the first write at a far offset, which
+/// stalls a download for seconds per gigabyte. A sparse file skips that.
+#[cfg(windows)]
+fn set_sparse(file: &std::fs::File, sparse: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+    let request = u8::from(sparse);
+    let mut returned = 0;
+    // SAFETY: the handle is open for the whole call, which is synchronous; the
+    // input is one readable byte (FILE_SET_SPARSE_BUFFER) and there is no output.
+    let done = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::from_ref(&request).cast(),
+            1,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if done == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 impl PartialFiles for LocalFiles {
+    #[cfg(windows)]
+    fn reserve<'a>(
+        &'a self,
+        file: &'a tokio::fs::File,
+        size: u64,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let file = file.try_clone().await?.into_std().await;
+            tokio::task::spawn_blocking(move || {
+                // A sparse file would only notice a full disk halfway through.
+                file.set_len(size)?;
+                file.set_len(0)?;
+                // FAT drives and some shares have no sparse files.
+                if let Err(error) = set_sparse(&file, true) {
+                    tracing::debug!(%error, "partial file is not sparse");
+                }
+                file.set_len(size)
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        })
+    }
+    /// Windows refuses to mount a disk image that is still marked sparse.
+    #[cfg(windows)]
+    fn settle<'a>(&'a self, path: &'a Path) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Ok(file) = Self::access(path, false).await else {
+                return;
+            };
+            let file = file.into_std().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                use std::os::windows::fs::MetadataExt;
+                if file.metadata()?.file_attributes() & 0x200 != 0 {
+                    set_sparse(&file, false)?;
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .await;
+        })
+    }
     fn create(
         &self,
         path: &Path,

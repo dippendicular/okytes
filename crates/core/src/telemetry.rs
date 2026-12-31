@@ -32,6 +32,8 @@ struct Link {
     end: Option<u64>,
     opened: Instant,
     received: AtomicU64,
+    /// Shared by every connection of the job.
+    total: Arc<AtomicU64>,
     progressed_ms: AtomicU64,
     state: AtomicU8,
     attempt: AtomicU32,
@@ -59,11 +61,12 @@ impl LinkGuard<'_> {
         self.link.attempt.store(attempt, Ordering::Relaxed);
         self.set_state(LinkState::Retrying);
     }
-    /// Count bytes accepted from the network. Two relaxed atomic stores.
+    /// Count bytes accepted from the network. A few relaxed atomics.
     pub fn received(&self, bytes: usize) {
         self.link
             .received
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.link.total.fetch_add(bytes as u64, Ordering::Relaxed);
         self.touch();
     }
     fn touch(&self) {
@@ -121,6 +124,8 @@ pub struct JobStats {
     pub peak_speed: f64,
     /// Durable bytes and instant when this session started transferring.
     started: Option<(Instant, u64)>,
+    /// Bytes received from the network this session.
+    received: Arc<AtomicU64>,
     /// Instant the session stopped, freezing the average.
     stopped: Option<Instant>,
 }
@@ -152,6 +157,8 @@ impl Telemetry {
         start: u64,
         end: Option<u64>,
     ) -> LinkGuard<'_> {
+        let mut total = Arc::default();
+        self.with_stats(job, |stats| total = stats.received.clone());
         let link = Arc::new(Link {
             id: self.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1),
             segment_start,
@@ -159,6 +166,7 @@ impl Telemetry {
             end,
             opened: Instant::now(),
             received: AtomicU64::new(0),
+            total,
             progressed_ms: AtomicU64::new(0),
             state: AtomicU8::new(LinkState::Connecting as u8),
             attempt: AtomicU32::new(0),
@@ -194,6 +202,13 @@ impl Telemetry {
                 ..Default::default()
             };
         });
+    }
+
+    /// Bytes received since this session started transferring.
+    pub fn received(&self, job: JobId) -> Option<u64> {
+        let stats = self.stats.lock().ok()?;
+        let stats = stats.get(&job).filter(|stats| stats.started.is_some())?;
+        Some(stats.received.load(Ordering::Relaxed))
     }
 
     /// Record the current admission limit and smoothed throughput.

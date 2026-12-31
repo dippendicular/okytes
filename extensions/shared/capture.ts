@@ -14,7 +14,9 @@ const reasons: Record<string, string> = {
     "The Okytes browser host closed the connection. Open Okytes and try again; if this persists, this extension's ID may not be registered (see the extension README).",
   timeout:
     "Okytes did not answer in time; the browser download continues.",
-  app_unavailable: "Okytes is not running. Open the Okytes desktop app.",
+  app_unavailable: "Okytes did not respond. Open the Okytes desktop app.",
+  launch_failed:
+    "Okytes could not be opened, so the browser kept this download. Open Okytes once from the Start menu or app list.",
   capture_rejected:
     "Okytes could not create this download. Check the destination folder in Okytes.",
   source_unavailable:
@@ -41,6 +43,21 @@ export function mediaSource(url: string): string {
   if (path.endsWith(".m3u8")) return `hls+${url}`;
   if (path.endsWith(".mpd")) return `dash+${url}`;
   throw new Error("Choose a .m3u8 or .mpd manifest");
+}
+// A video's own link is often a hash, so the page title names the file. Streams
+// keep the app's name: their container is known only after the manifest is read.
+export function videoName(url: string, title: string): string | null {
+  const path = new URL(url).pathname;
+  if (/\.(m3u8|mpd)$/i.test(path)) return null;
+  const type = /\.(mp4|m4v|webm|mkv|mov|ogv|avi)$/i.exec(path)?.[1] ?? "mp4";
+  let name = [...title]
+    .map((c) => (c < " " || (c >= "\x7f" && c <= "\x9f") || '\\/:*?"<>|'.includes(c) ? " " : c))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  while (new TextEncoder().encode(name).length > 150)
+    name = [...name].slice(0, -1).join("");
+  return name ? `${name.trim()}.${type.toLowerCase()}` : null;
 }
 export function validMagnet(value: string): boolean {
   try {
@@ -75,6 +92,10 @@ export function validTorrentUrl(value: string): boolean {
 }
 // Each request has a bounded lifetime; the MV3 worker can reconnect on the next
 // user/browser event. The extension never receives the desktop handshake token.
+// A capture may have to start the desktop app first, so it waits longer than a
+// ping. The browser's own transfer keeps running until Okytes accepts.
+const PING_TIMEOUT = 9000;
+const CAPTURE_TIMEOUT = 35000;
 export function nativeRequest(
   api: Browser,
   request: Request,
@@ -96,7 +117,10 @@ export function nativeRequest(
       if (response) resolve(response);
       else reject(new BridgeError(code));
     };
-    const timer = setTimeout(() => finish(undefined, "timeout"), 9000);
+    const timer = setTimeout(
+      () => finish(undefined, "timeout"),
+      request.operation.kind === "Ping" ? PING_TIMEOUT : CAPTURE_TIMEOUT,
+    );
     port.onDisconnect.addListener(() => {
       // Chromium and Firefox report a missing or disallowed host only here.
       const detail = api.runtime.lastError?.message ?? "";
@@ -143,6 +167,32 @@ export async function handoff(
     version: 1,
     id: crypto.randomUUID(),
     operation: { kind: "Capture", value: capture },
+  };
+  try {
+    return await nativeRequest(api, request);
+  } catch (error) {
+    if (!(error instanceof BridgeError) || error.code === "host_missing")
+      throw error;
+    return nativeRequest(api, request);
+  }
+}
+
+// The request UUID is the job UUID here too, so a retry is safe.
+export async function handoffVideo(
+  api: Browser,
+  url: string,
+  height: number,
+  title: string,
+): Promise<Response> {
+  if (!validUrl(url)) throw new BridgeError("invalid_url");
+  const printable = [...title]
+    .filter((c) => c >= " " && (c < "\x7f" || c > "\x9f"))
+    .slice(0, 200)
+    .join("");
+  const request: Request = {
+    version: 1,
+    id: crypto.randomUUID(),
+    operation: { kind: "Video", value: { url, height, title: printable || null } },
   };
   try {
     return await nativeRequest(api, request);
@@ -204,6 +254,14 @@ export function browserName(item: DownloadItem, url: string): string | null {
 // Remove the cancelled entry from the browser's list; Okytes shows the
 // download from here on. Never affects the outcome of a capture.
 export async function forget(api: Browser, id: number): Promise<void> {
+  try {
+    // A small file can finish here while the app is still starting. Keep its
+    // entry then, so the saved file stays reachable from the browser.
+    const [item] = (await api.downloads.search?.({ id })) ?? [];
+    if (item?.state === "complete") return;
+  } catch {
+    // Cancelling below also settles an entry that cannot be read.
+  }
   try {
     await api.downloads.cancel(id);
   } catch {

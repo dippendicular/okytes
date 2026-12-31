@@ -18,11 +18,9 @@ pub struct Merges {
     lock: tokio::sync::Mutex<()>,
 }
 
-/// ffmpeg from OKYTES_FFMPEG, else from PATH.
+/// ffmpeg from OKYTES_FFMPEG, else the one shipped with the app, else PATH.
 fn program() -> PathBuf {
-    std::env::var_os("OKYTES_FFMPEG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ffmpeg"))
+    okytes_desktop_service::tools::ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
 fn command(program: &Path) -> tokio::process::Command {

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 const [, , platform, output] = process.argv;
 if (!["linux", "windows", "macos"].includes(platform) || !output)
@@ -15,13 +16,20 @@ const windows =
         timestampUrl: "http://timestamp.digicert.com",
       }
     : undefined;
+// Prepared by video-tools.mjs; absent where the programs are not bundled.
+const videoTools =
+  platform === "windows" &&
+  existsSync("apps/desktop/src-tauri/video-tools/NOTICE.txt");
 await writeFile(
   output,
   JSON.stringify(
     {
       bundle: {
         createUpdaterArtifacts: signing,
-        resources: ["third-party-notices/**/*"],
+        resources: [
+          "third-party-notices/**/*",
+          ...(videoTools ? ["video-tools/**/*"] : []),
+        ],
         externalBin: [
           "binaries/okytes-cli",
           "binaries/okytes-daemon",
@@ -33,7 +41,7 @@ await writeFile(
         updater: {
           pubkey: process.env.OKYTES_UPDATE_PUBLIC_KEY ?? "",
           requireSignedVersion: true,
-          windows: { installMode: "basicUi" },
+          windows: { installMode: "passive" },
         },
       },
     },

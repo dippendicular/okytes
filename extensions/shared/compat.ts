@@ -17,6 +17,7 @@ export interface DownloadItem {
 export interface Tab {
   id?: number;
   url?: string;
+  title?: string;
   incognito?: boolean;
 }
 export interface NativePort {
@@ -35,7 +36,7 @@ export interface Browser {
     onMessage: Event<
       [
         unknown,
-        { id?: string; url?: string; tab?: Tab },
+        { id?: string; url?: string; frameId?: number; tab?: Tab },
         (response: unknown) => void,
       ]
     >;
@@ -49,15 +50,21 @@ export interface Browser {
       [{ id: number; filename?: { current?: string }; state?: { current?: string } }]
     >;
     cancel(id: number): Promise<void>;
+    search?(query: { id: number }): Promise<DownloadItem[]>;
     erase?(query: { id: number }): Promise<number[]>;
     download(input: { url: string }): Promise<number>;
   };
   tabs: {
     query(input: { active: boolean; currentWindow: boolean }): Promise<Tab[]>;
+    sendMessage(
+      tabId: number,
+      message: unknown,
+      options: { frameId: number },
+    ): Promise<unknown>;
   };
   storage: {
     local: {
-      get(key: string): Promise<Record<string, unknown>>;
+      get(key: string | string[]): Promise<Record<string, unknown>>;
       set(value: Record<string, unknown>): Promise<void>;
     };
   };
@@ -75,7 +82,8 @@ export interface Browser {
   };
   scripting: {
     executeScript<T>(input: {
-      target: { tabId: number };
+      target: { tabId: number; allFrames?: boolean; frameIds?: number[] };
+      world?: "MAIN" | "ISOLATED";
       func: () => T;
     }): Promise<{ result: T }[]>;
     registerContentScripts(
@@ -96,15 +104,17 @@ export interface Browser {
         },
       ]
     >;
-    onBeforeRequest: Event<[{ url: string; tabId: number; type: string }]>;
+    onBeforeRequest: Event<
+      [{ url: string; tabId: number; frameId: number; type: string }]
+    >;
   };
   contextMenus: ContextMenus;
   /** Firefox's native name; `contextMenus` is an alias there. */
   menus?: ContextMenus;
   action?: {
-    setBadgeText(input: { text: string }): Promise<void>;
-    setBadgeBackgroundColor(input: { color: string }): Promise<void>;
-    setTitle(input: { title: string }): Promise<void>;
+    setBadgeText(input: { text: string; tabId?: number }): Promise<void>;
+    setBadgeBackgroundColor(input: { color: string; tabId?: number }): Promise<void>;
+    setTitle(input: { title: string; tabId?: number }): Promise<void>;
   };
 }
 export interface ContextMenus {

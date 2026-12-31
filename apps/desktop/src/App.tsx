@@ -3,21 +3,37 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { FileTransferForm, MediaForm } from "./Transfers";
+import { VideoToolsNotice } from "./VideoTools";
 import { TorrentForm, TorrentDiagnostics } from "./Torrents";
 import { TrafficSettings, defaultTraffic } from "./TrafficSettings";
-import { Updates } from "./Updates";
+import { UpdateNotice, Updates } from "./Updates";
 import { QuickAccess } from "./QuickAccess";
 import { PeerShare } from "./PeerShare";
 import { DownloadDetails } from "./Details";
 import { ZipPreview } from "./ZipPreview";
 import { Crawler } from "./Crawler";
 import { CloudSettings, StorageSettings } from "./CloudSettings";
+import { CaptureNotice } from "./CaptureNotice";
+import {
+  ContextMenu,
+  fileActions,
+  hasFile,
+  type FileAction,
+  type MenuItem,
+} from "./FileActions";
+import { FileIcon, Icon, type IconName } from "./icons";
 import { AutomationSettings, StartAt, WhenDoneNotice } from "./Automation";
 import {
   api,
   bytes,
+  categories,
   category,
+  duration,
+  isYouTube,
   parseUrls,
+  timeLeft,
+  trackPace,
+  withQuality,
   type Action,
   type Job,
   type Settings,
@@ -31,6 +47,15 @@ const views = [
   "Completed",
   "Failed",
 ] as const;
+const viewIcons: Record<(typeof views)[number], IconName> = {
+  "All downloads": "all",
+  Active: "active",
+  Queued: "queued",
+  Completed: "completed",
+  Failed: "failed",
+};
+// Fixed by the virtualized list; the CSS row fills whichever applies.
+const rowHeight = { comfortable: 62, compact: 48 };
 type SortKey = "latest" | "name" | "progress";
 
 function friendlyError(value: unknown): string {
@@ -48,10 +73,17 @@ function friendlyError(value: unknown): string {
 }
 
 function elapsed(job: Job): string {
-  const seconds = Math.max(0, Math.round((Date.parse(job.updated_at) - Date.parse(job.created_at)) / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  return duration(
+    Math.max(0, Date.parse(job.updated_at) - Date.parse(job.created_at)) / 1000,
+  );
+}
+
+function host(url: string): string {
+  try {
+    return new URL(url.replace(/^(hls|dash)\+/, "")).host;
+  } catch {
+    return "";
+  }
 }
 
 function shortcutFromEvent(event: KeyboardEvent | React.KeyboardEvent): string | null {
@@ -82,7 +114,9 @@ function Modal({
         <Dialog.Content className={wide ? "dialog wide" : "dialog"}>
           <div className="dialog-title">
             <Dialog.Title>{title}</Dialog.Title>
-            <Dialog.Close aria-label="Close dialog">×</Dialog.Close>
+            <Dialog.Close aria-label="Close dialog" className="icon-button">
+              <Icon name="close" />
+            </Dialog.Close>
           </div>
           <Dialog.Description className="sr-only">
             {title} options
@@ -108,6 +142,7 @@ export function App() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("All types");
   const [error, setError] = useState("");
+  const [menu, setMenu] = useState<{ job: Job; x: number; y: number }>();
   const [errorDetails, setErrorDetails] = useState<Job>();
   const [addOpen, setAddOpen] = useState(false);
   const [torrentOpen, setTorrentOpen] = useState(false);
@@ -121,6 +156,7 @@ export function App() {
   const [urls, setUrls] = useState("");
   const [destination, setDestination] = useState("");
   const [duplicates, setDuplicates] = useState(false);
+  const [quality, setQuality] = useState("1080p");
   const [organize, setOrganize] = useState(true);
   const [sort, setSort] = useState<SortKey>("latest");
   const [removeJob, setRemoveJob] = useState<Job>();
@@ -174,6 +210,7 @@ export function App() {
         result.push(...page.jobs);
         offset = page.next;
       }
+      trackPace(result);
       setJobs(result);
       // Open a window once per transition into an active transfer. The first
       // refresh only records states, so launching the app opens nothing.
@@ -297,14 +334,70 @@ export function App() {
       }),
     [jobs, view, search, filter, sort],
   );
+  const height =
+    rowHeight[settings?.density === "compact" ? "compact" : "comfortable"];
   const virtual = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => scroll.current,
-    estimateSize: () => 84,
+    estimateSize: () => height,
     overscan: 8,
   });
+  useEffect(() => virtual.measure(), [virtual, height]);
   const selectedJob = jobs.find((job) => job.id === selected);
 
+  function openFile(job: Job, how: FileAction) {
+    setError("");
+    api.openDownload(job.id, how).catch((e: unknown) => setError(String(e)));
+  }
+  function showDetails(job: Job) {
+    // Own window like a classic download manager; the in-app dialog remains
+    // for rename, priority and history actions.
+    void api.openDetails(job.id).catch(() => {
+      setSelected(job.id);
+      setRename(job.name);
+    });
+  }
+  function menuItems(job: Job): MenuItem[] {
+    const items: MenuItem[] = hasFile(job)
+      ? fileActions().map(({ key, label, icon }) => ({
+          label,
+          icon,
+          run: () => openFile(job, key),
+        }))
+      : [];
+    if (active.includes(job.state) || job.state === "Queued")
+      items.push({
+        label: job.state === "Seeding" ? "Stop sharing" : "Pause",
+        icon: job.state === "Seeding" ? "stop" : "pause",
+        run: () => void act(job, { kind: "Pause" }),
+      });
+    if (["Paused", "Failed"].includes(job.state))
+      items.push({
+        label: "Resume",
+        icon: "play",
+        run: () => void act(job, { kind: "Resume" }),
+      });
+    return [
+      ...items,
+      {
+        label: "Copy link",
+        icon: "copy",
+        divided: items.length > 0,
+        run: () =>
+          void navigator.clipboard
+            .writeText(job.url.replace(/^(hls|dash)\+/, ""))
+            .catch(() => setError("The link could not be copied.")),
+      },
+      { label: "Details", icon: "details", run: () => showDetails(job) },
+      {
+        label: "Remove",
+        icon: "remove",
+        danger: true,
+        divided: true,
+        run: () => requestRemove(job),
+      },
+    ];
+  }
   async function act(job: Job, action: Action) {
     setBusy(true);
     setError("");
@@ -321,7 +414,7 @@ export function App() {
     setBusy(true);
     setError("");
     try {
-      const parsed = parseUrls(urls);
+      const parsed = parseUrls(urls).map((link) => withQuality(link, quality));
       await api.add({
         urls: parsed,
         destination: organize && destination === settings?.destination ? null : destination || null,
@@ -333,7 +426,9 @@ export function App() {
       await refresh();
     } catch (e) {
       if (/duplicate URL/i.test(String(e))) {
-        setDuplicateUrls(parseUrls(urls));
+        setDuplicateUrls(
+          parseUrls(urls).map((link) => withQuality(link, quality)),
+        );
       } else {
         setError(friendlyError(e));
       }
@@ -395,6 +490,9 @@ export function App() {
   }
   const totalSpeed = jobs.reduce((sum, job) => sum + job.speed, 0);
   const peak = Math.max(1, ...samples);
+  const trace = samples
+    .map((value, i) => `${600 - ((samples.length - 1 - i) * 600) / 59},${58 - (value / peak) * 54}`)
+    .join(" ");
 
   return (
     <div
@@ -419,34 +517,19 @@ export function App() {
       }}
     >
       <aside className="sidebar">
-        <div className="brand">
-          <div>
-            <img
-              className="brand-logo"
-              src="/brand/okytes_logo_transperant.png"
-              alt="Okytes"
-            />
-            <small>DOWNLOAD MANAGER</small>
-          </div>
-        </div>
-        <button className="primary add" onClick={() => setAddOpen(true)}>
-          ＋ Add downloads
-        </button>
-        <button onClick={() => setTorrentOpen(true)}>Add torrent</button>
-        <button onClick={() => setFileOpen(true)}>Add FTP / SFTP</button>
-        <button onClick={() => setMediaOpen(true)}>Add media</button>
-        <button onClick={() => setCrawlOpen(true)}>Crawl website</button>
-        <button onClick={() => setPeerOpen(true)}>LAN Share</button>
+        <img className="brand" src="/brand/okytes_icon_transperant.png" alt="Okytes" />
         <nav aria-label="Download views">
           {views.map((name) => (
             <button
               key={name}
               aria-current={view === name ? "page" : undefined}
               className={view === name ? "nav selected" : "nav"}
+              aria-label={name}
               onClick={() => setView(name)}
             >
-              {name}
-              <span>
+              <Icon name={viewIcons[name]} size={22} />
+              <span>{name === "All downloads" ? "All" : name}</span>
+              <span className="count">
                 {
                   jobs.filter(
                     (job) =>
@@ -464,18 +547,46 @@ export function App() {
             </button>
           ))}
         </nav>
-        <div className="sidebar-bottom">
+        <div className="utilities">
           <button
+            className="icon-button"
+            aria-label="Keyboard shortcuts"
+            title="Keyboard shortcuts"
+            onClick={() => setHelpOpen(true)}
+          >
+            <Icon name="keyboard" />
+          </button>
+          <button
+            className="icon-button"
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Icon name="settings" />
+          </button>
+        </div>
+      </aside>
+      <main>
+        <section className="sources" aria-label="Add downloads from">
+          <button className="primary add" onClick={() => setAddOpen(true)}>
+            <Icon name="add" size={20} />
+            Add downloads
+          </button>
+          <button
+            className="icon-button"
+            aria-label="Paste from clipboard"
+            title="Paste links from the clipboard"
             onClick={() => {
               void clipboard();
             }}
           >
-            Paste from clipboard
+            <Icon name="paste" />
           </button>
-          <label className="file-button">
-            Import URL file
+          <label className="icon-button file-button" title="Import links from a text file">
+            <Icon name="import" />
             <input
               type="file"
+              aria-label="Import URL file"
               accept=".txt,.urls,text/plain"
               onChange={(e) => {
                 void importFile(e.target.files?.[0]);
@@ -483,58 +594,82 @@ export function App() {
               }}
             />
           </label>
-          <button onClick={() => setSettingsOpen(true)}>Settings</button>
-          <button onClick={() => setHelpOpen(true)}>Keyboard shortcuts</button>
-        </div>
-      </aside>
-      <main>
-        <header>
+          <span className="divider" />
+          {(
+            [
+              ["torrent", "Torrent", "Add torrent", setTorrentOpen],
+              ["media", "Media", "Add media", setMediaOpen],
+              ["server", "FTP", "Add FTP / SFTP", setFileOpen],
+              ["website", "Website", "Crawl website", setCrawlOpen],
+              ["share", "LAN Share", "LAN Share", setPeerOpen],
+            ] as const
+          ).map(([icon, label, name, open]) => (
+            <button
+              key={icon}
+              className="tool"
+              aria-label={name}
+              title={name}
+              onClick={() => open(true)}
+            >
+              <Icon name={icon} size={20} />
+              <span>{label}</span>
+            </button>
+          ))}
           <QuickAccess />
-          <div>
-            <p className="eyebrow">YOUR DOWNLOADS</p>
-            <h1>{view}</h1>
-            <p className="muted">
-              {filtered.length} downloads ·{" "}
-              {jobs.filter((j) => active.includes(j.state)).length} running
-            </p>
-          </div>
-          <div className="speed-summary">
+          <section className="speed" aria-label="Transfer speed">
+            <svg
+              viewBox="0 0 600 60"
+              preserveAspectRatio="none"
+              role="img"
+              aria-label="Measured transfer rate over the last 30 seconds"
+            >
+              <polyline points={trace} />
+            </svg>
             <strong>{bytes(totalSpeed)}/s</strong>
-            <span>Current transfer rate</span>
-          </div>
-        </header>
+          </section>
+        </section>
         {error && (
           <div role="alert" className="alert">
             {error}
             <button aria-label="Dismiss error" onClick={() => setError("")}>
-              ×
+              <Icon name="close" />
             </button>
           </div>
         )}
+        <UpdateNotice />
         <WhenDoneNotice />
+        <VideoToolsNotice jobs={jobs} />
+        <CaptureNotice
+          onOpen={(id) => {
+            void api.openDetails(id).catch(() => setSelected(id));
+          }}
+        />
         <section className="toolbar" aria-label="Search and filters">
-          <input
-            ref={searchInput}
-            type="search"
-            aria-label="Search downloads"
-            placeholder="Search filenames, URLs or folders…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
+          <header>
+            <h1>{view}</h1>
+            <p className="muted">
+              {filtered.length} total
+              {jobs.some((j) => active.includes(j.state)) &&
+                `, ${jobs.filter((j) => active.includes(j.state)).length} running`}
+            </p>
+          </header>
+          <div className="search">
+            <Icon name="search" />
+            <input
+              ref={searchInput}
+              type="search"
+              aria-label="Search downloads"
+              placeholder="Search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
           <select
             aria-label="File category"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
           >
-            {[
-              "All types",
-              "Video",
-              "Audio",
-              "Image",
-              "Archive",
-              "Document",
-              "Other",
-            ].map((value) => (
+            {["All types", ...categories].map((value) => (
               <option key={value}>{value}</option>
             ))}
           </select>
@@ -564,13 +699,15 @@ export function App() {
               })();
             }}
           >
+            <Icon name="pause" />
             Pause all
           </button>
         </section>
-        <div className="list-heading">
-          <span>FILE / SOURCE</span>
-          <span>PROGRESS / TRANSFER</span>
-          <span>CONTROLS</span>
+        <div className="columns" aria-hidden="true">
+          <span>Name</span>
+          <span>Progress</span>
+          <span>Speed</span>
+          <span>Time left</span>
         </div>
         <div
           ref={scroll}
@@ -589,6 +726,10 @@ export function App() {
                   aria-setsize={filtered.length}
                   key={job.id}
                   className="job-row"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setMenu({ job, x: e.clientX, y: e.clientY });
+                  }}
                   style={{
                     position: "absolute",
                     top: 0,
@@ -598,114 +739,137 @@ export function App() {
                     transform: `translateY(${item.start}px)`,
                   }}
                 >
-                  <div className="file-cell">
-                    <span
-                      className={`file-icon ${category(job.name).toLowerCase()}`}
+                  <progress
+                    className={job.state.toLowerCase()}
+                    aria-label={`${job.name} progress`}
+                    value={
+                      job.total === null
+                        ? undefined
+                        : job.total === 0 && job.state === "Completed"
+                          ? 1
+                          : job.bytes
+                    }
+                    max={
+                      job.total === null ? undefined : Math.max(1, job.total)
+                    }
+                    aria-valuetext={
+                      job.total === null
+                        ? `${bytes(job.bytes)} downloaded; total size unknown`
+                        : undefined
+                    }
+                  />
+                  <FileIcon name={job.name} type={category(job.name)} />
+                  <div className="job-main">
+                    <button
+                      className="filename"
+                      title={job.url}
+                      onClick={() => {
+                        setSelected(job.id);
+                        setRename(job.name);
+                      }}
                     >
-                      {category(job.name).slice(0, 3).toUpperCase()}
-                    </span>
-                    <div className="file-meta">
-                      <button
-                        className="filename"
-                        onClick={() => {
-                          setSelected(job.id);
-                          setRename(job.name);
-                        }}
-                      >
-                        {job.name}
-                      </button>
-                      <small title={job.url}>{job.url}</small>
-                    </div>
-                  </div>
-                  <div className="progress-cell">
-                    <div className="progress-label">
+                      {job.name}
+                    </button>
+                    <div className="job-meta">
                       <span className={`status ${job.state.toLowerCase()}`}>
                         {job.state}
                       </span>
-                      <span>
-                        {bytes(job.bytes)} /{" "}
-                        {job.total === null ? "unknown" : bytes(job.total)}
-                      </span>
+                      {job.state === "Failed" && job.error ? (
+                        <button
+                          className="error-link"
+                          aria-label={`Error details for ${job.name}`}
+                          onClick={() => setErrorDetails(job)}
+                        >
+                          {friendlyError(job.error)}
+                        </button>
+                      ) : (
+                        <span className="source">
+                          {job.state === "Completed"
+                            ? `in ${elapsed(job)}, from ${host(job.url)}`
+                            : job.state === "Probing"
+                              ? `connecting to ${host(job.url)}${job.retries ? `, retry ${job.retries}` : ""}`
+                              : `from ${host(job.url)}`}
+                          {job.priority !== 0 && `, priority ${job.priority}`}
+                        </span>
+                      )}
                     </div>
-                    <progress
-                      aria-label={`${job.name} progress`}
-                      value={
-                        job.total === null
-                          ? undefined
-                          : job.total === 0 && job.state === "Completed"
-                            ? 1
-                            : job.bytes
-                      }
-                      max={
-                        job.total === null ? undefined : Math.max(1, job.total)
-                      }
-                      aria-valuetext={
-                        job.total === null
-                          ? `${bytes(job.bytes)} downloaded; total size unknown`
-                          : undefined
-                      }
-                    />
-                    <small>
-                      {job.speed
-                        ? `${bytes(job.speed)}/s · ${job.total ? `${Math.ceil((job.total - job.bytes) / job.speed)}s remaining` : "size unknown"}`
-                        : category(job.name)}
-                      {job.priority ? ` · Priority ${job.priority}` : ""}
-                      {job.state === "Completed" ? ` · Completed in ${elapsed(job)}` : ""}
-                      {job.state === "Probing" ? ` · Connecting to server${job.retries ? ` · retry ${job.retries}` : ""}` : ""}
-                    </small>
-                    {job.state === "Failed" && job.error && (
-                      <button
-                        className="error-details-button"
-                        aria-label={`Error details for ${job.name}`}
-                        onClick={() => setErrorDetails(job)}
-                      >
-                        Error details
-                      </button>
+                  </div>
+                  <div className="figure">
+                    {job.total !== null &&
+                    job.total > 0 &&
+                    job.bytes < job.total ? (
+                      <>
+                        <strong>
+                          {Math.floor((job.bytes / job.total) * 100)}%
+                        </strong>
+                        <small>of {bytes(job.total)}</small>
+                      </>
+                    ) : (
+                      <span>
+                        {job.total === null && !job.bytes
+                          ? "Unknown"
+                          : bytes(job.bytes)}
+                      </span>
                     )}
+                  </div>
+                  <div className="figure">
+                    {job.speed > 0 && `${bytes(job.speed)}/s`}
+                  </div>
+                  <div className="figure">
+                    {timeLeft(job)}
                   </div>
                   <div className="row-controls">
                     {(active.includes(job.state) || job.state === "Queued") && (
                       <button
+                        className="icon-button"
                         disabled={busy}
                         aria-label={`${job.state === "Seeding" ? "Stop sharing" : "Pause"} ${job.name}`}
+                        title={job.state === "Seeding" ? "Stop sharing" : "Pause"}
                         onClick={() => {
                           void act(job, { kind: "Pause" });
                         }}
                       >
-                        {job.state === "Seeding" ? "Stop sharing" : "Pause"}
+                        <Icon name={job.state === "Seeding" ? "stop" : "pause"} />
                       </button>
                     )}
                     {["Paused", "Failed"].includes(job.state) && (
                       <button
+                        className="icon-button resume"
                         disabled={busy}
                         aria-label={`Resume ${job.name}`}
+                        title="Resume"
                         onClick={() => {
                           void act(job, { kind: "Resume" });
                         }}
                       >
-                        Resume
+                        <Icon name="play" />
+                      </button>
+                    )}
+                    {job.state === "Completed" && (
+                      <button
+                        className="icon-button"
+                        aria-label={`Open the location of ${job.name}`}
+                        title="Open file location"
+                        onClick={() => openFile(job, "folder")}
+                      >
+                        <Icon name="folder" />
                       </button>
                     )}
                     <button
+                      className="icon-button"
                       aria-label={`Details for ${job.name}`}
-                      onClick={() => {
-                        // Own window like a classic download manager; the in-app
-                        // dialog remains for rename, priority and history actions.
-                        void api.openDetails(job.id).catch(() => {
-                          setSelected(job.id);
-                          setRename(job.name);
-                        });
-                      }}
+                      title="Details"
+                      onClick={() => showDetails(job)}
                     >
-                      Details
+                      <Icon name="details" />
                     </button>
                     <button
                       className="icon-button danger"
                       aria-label={`Remove ${job.name}`}
-                      title="Remove from history"
+                      title="Remove"
                       onClick={() => requestRemove(job)}
                     >
-                      ×
+                      <Icon name="remove" />
                     </button>
                   </div>
                 </div>
@@ -714,26 +878,23 @@ export function App() {
           </div>
           {!filtered.length && (
             <div className="empty" role="listitem">
-              <span>↓</span>
+              <Icon name="active" size={40} />
               <h2>
                 {search || filter !== "All types"
                   ? "No matching downloads"
-                  : "Your downloads belong here"}
+                  : "No downloads yet"}
               </h2>
               <p>
-                Paste a link, import a URL file, or drop links onto this window.
+                Paste a link, or drop links or a text file onto this window.
               </p>
               <button onClick={() => setAddOpen(true)}>Add a download</button>
             </div>
           )}
         </div>
         <footer>
-          <div>
-            <span className="dot" />{" "}
-            {connected
-              ? "Engine connected · durable checkpoints"
-              : "Connecting to engine…"}
-          </div>
+          <span className={connected ? "engine on" : "engine"}>
+            {connected ? "Ready" : "Connecting to engine…"}
+          </span>
           {upload && (
             <span>
               Uploading {upload.name} to{" "}
@@ -742,52 +903,46 @@ export function App() {
               {upload.total ? Math.floor((upload.sent / upload.total) * 100) : 0}%
             </span>
           )}
-          <span>
-            {settings?.concurrency ?? "—"} simultaneous downloads · History
-            entries {historyOffset + 1}–{historyOffset + jobs.length}
-          </span>
-          <div className="history-pages">
-            <button
-              disabled={!historyOffset || busy}
-              onClick={() =>
-                setHistoryOffset(Math.max(0, historyOffset - 2048))
-              }
-            >
-              Previous history page
-            </button>
-            <button
-              disabled={!hasMore || busy}
-              onClick={() => setHistoryOffset(historyOffset + 2048)}
-            >
-              Next history page
-            </button>
-          </div>
+          <span>Up to {settings?.concurrency ?? "—"} at once</span>
+          {(historyOffset > 0 || hasMore) && (
+            <div className="history-pages">
+              <button
+                className="icon-button"
+                aria-label="Previous history page"
+                disabled={!historyOffset || busy}
+                onClick={() =>
+                  setHistoryOffset(Math.max(0, historyOffset - 2048))
+                }
+              >
+                <Icon name="back" />
+              </button>
+              <span>
+                {historyOffset + 1}–{historyOffset + jobs.length}
+              </span>
+              <button
+                className="icon-button"
+                aria-label="Next history page"
+                disabled={!hasMore || busy}
+                onClick={() => setHistoryOffset(historyOffset + 2048)}
+              >
+                <Icon name="next" />
+              </button>
+            </div>
+          )}
         </footer>
-        <section className="graph" aria-label="Transfer speed history">
-          <div>
-            <strong>Transfer activity</strong>
-            <span>Last 30 seconds · {bytes(totalSpeed)}/s</span>
-          </div>
-          <svg
-            viewBox="0 0 600 60"
-            preserveAspectRatio="none"
-            role="img"
-            aria-label="Measured transfer rate over the last 30 seconds"
-          >
-            <polyline
-              points={samples
-                .map(
-                  (value, index) =>
-                    `${(index * 600) / 59},${58 - (value / peak) * 54}`,
-                )
-                .join(" ")}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            />
-          </svg>
-        </section>
       </main>
+      {menu && (
+        <ContextMenu
+          key={`${menu.job.id} ${menu.x} ${menu.y}`}
+          x={menu.x}
+          y={menu.y}
+          label={`Actions for ${menu.job.name}`}
+          items={menuItems(
+            jobs.find((job) => job.id === menu.job.id) ?? menu.job,
+          )}
+          close={() => setMenu(undefined)}
+        />
+      )}
       <Modal
         title="Error details"
         open={!!errorDetails}
@@ -822,6 +977,26 @@ export function App() {
               required
             />
           </label>
+          {urls.split(/\s+/).some(isYouTube) && (
+            <label>
+              YouTube quality
+              <select
+                value={quality}
+                onChange={(e) => setQuality(e.target.value)}
+              >
+                <option value="2160p">4K (2160p)</option>
+                <option value="1440p">1440p</option>
+                <option value="1080p">1080p</option>
+                <option value="720p">720p</option>
+                <option value="480p">480p</option>
+                <option value="360p">360p</option>
+                <option value="audio">Audio only (M4A)</option>
+              </select>
+              <small className="muted">
+                If a video does not have this quality, the next lower one is used.
+              </small>
+            </label>
+          )}
           <label>
             Save to
             <input
@@ -1235,7 +1410,7 @@ export function App() {
             </div>
             <label className="checkbox">
               <input type="checkbox" checked={settings.animations} onChange={(e) => setSettings({ ...settings, animations: e.target.checked })} />
-              Background animation and interface motion
+              Interface animations
             </label>
             <fieldset className="settings-section">
               <legend>History removal</legend>
@@ -1276,7 +1451,7 @@ export function App() {
                   setSettings({ ...settings, notifications: e.target.checked })
                 }
               />
-              Desktop notifications on completion and failure
+              Notify when a browser download is added, completed or failed
             </label>
             <label className="checkbox">
               <input

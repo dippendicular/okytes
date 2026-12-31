@@ -94,10 +94,18 @@ impl Api {
         }
         std::fs::create_dir_all(directory)?;
         std::fs::create_dir_all(destination)?;
-        let database = directory.join("okytes.db");
-        let session = Session::open(&database, destination)
+        let session = Session::open(&directory.join("okytes.db"), destination)
             .await
             .map_err(|_| io::Error::other("cannot open queue profile"))?;
+        Self::attach(session, directory, policy).await
+    }
+    /// Serve a queue this process already owns, such as the desktop app's.
+    pub async fn attach(
+        session: Arc<Session>,
+        directory: &FsPath,
+        policy: Policy,
+    ) -> io::Result<Arc<Self>> {
+        let database = directory.join("okytes.db");
         let peer_store = session.profile_store();
         let peer_identity = Arc::new(crate::peer_identity::Identity::open(directory)?);
         let tokens = Tokens::open(
@@ -308,9 +316,7 @@ fn permission(method: &Method, path: &str) -> Result<Option<Permission>, ()> {
     let post = *method == Method::POST;
     match parts.as_slice() {
         ["v1", "openapi.json"] | ["v1", "capabilities"] if get => Ok(None),
-        ["v1", "jobs"] | ["v1", "jobs", _] | ["v1", "records"] | ["v1", "records", _]
-            if get =>
-        {
+        ["v1", "jobs"] | ["v1", "jobs", _] | ["v1", "records"] | ["v1", "records", _] if get => {
             Ok(Some(Permission::JobsRead))
         }
         ["v1", "torrents", id] if get && *id != "inspect" => Ok(Some(Permission::JobsRead)),
@@ -1653,14 +1659,22 @@ async fn inspect_zip(
     State(api): State<Arc<Api>>,
     Json(url): Json<String>,
 ) -> Result<Json<okytes_core::desktop::ZipListing>, Response> {
-    api.session.inspect_zip(url).await.map(Json).map_err(rejection)
+    api.session
+        .inspect_zip(url)
+        .await
+        .map(Json)
+        .map_err(rejection)
 }
 #[utoipa::path(post,path="/v1/playlist/expand",request_body=String,responses((status=200,body=Vec<String>)),security(("bearer"=[])))]
 async fn expand_playlist(
     State(api): State<Arc<Api>>,
     Json(url): Json<String>,
 ) -> Result<Json<Vec<String>>, Response> {
-    api.session.expand_playlist(url).await.map(Json).map_err(rejection)
+    api.session
+        .expand_playlist(url)
+        .await
+        .map(Json)
+        .map_err(rejection)
 }
 #[utoipa::path(post,path="/v1/crawl",request_body=okytes_core::desktop::CrawlInput,responses((status=200,body=okytes_core::desktop::CrawlResult)),security(("bearer"=[])))]
 async fn crawl(

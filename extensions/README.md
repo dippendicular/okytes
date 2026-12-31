@@ -10,8 +10,9 @@ Store publication is a separate step.
 
 <img width="360" alt="Okytes" src="../assets/images/brand/okytes_logo_transperant.png" />
 
-Browser integration requires the running Okytes desktop app and its separately
-registered native host. The host forwards captures over authenticated per-user
+Browser integration requires the installed Okytes desktop app and its separately
+registered native host. If the app is closed when a download is captured, the
+host opens it and waits up to 25 seconds. The host forwards captures over authenticated per-user
 IPC; it does not run downloads. Closing the browser or killing its host after
 acceptance leaves the desktop transfer running.
 
@@ -100,11 +101,23 @@ All automatic capture skips private browsing and extension-created downloads.
 **Allow this site** grants optional session/request access for one origin. Reload
 the page to enable Alt-click bypass. Cookies and allowlisted observed headers are
 handed off in memory for one job. A desktop restart loses those session values;
-credential-bearing jobs then require a new browser capture. A plain unauthenticated
-job retains normal crash recovery.
+jobs that used cookies or an authorization header then need a new browser capture,
+which continues the same job when the server still offers the same file. Other jobs
+resume without the browser.
 
-Media detection lists candidate `.m3u8` and `.mpd` URLs. Review them and use
-**Send to Okytes** to create HLS/DASH jobs. Okytes validates the manifest and
+The popup lists the **Videos on this page**; the toolbar icon shows how many there
+are. Open a video to see its qualities and choose one to download it. It finds
+plain video files, HLS/DASH streams and single YouTube videos. Other players that
+assemble the video in script offer no address to download. The extension settings
+can also put a **Download video** button on the video itself.
+
+For YouTube the extension sends only the page address, title and chosen quality.
+The app fetches the video without your browser cookies, so private and
+age-restricted videos fail. Download only what you own or may copy: YouTube's
+terms do not allow downloads in general, and the Chrome Web Store may refuse
+extensions that help with them.
+
+`.m3u8` and `.mpd` links sent from the box become HLS/DASH jobs too. Okytes validates the manifest and
 selected segments, supports VOD and authorized AES-128 HLS, and refuses DRM,
 live streams and unsupported assembly formats. Automatic ordinary URL capture
 does not reinterpret arbitrary files as media.
@@ -134,8 +147,8 @@ Okytes cannot take them.
 | Message | What to do |
 |---|---|
 | Okytes browser host is not installed | Launch the Okytes desktop app once; it registers the host. |
-| The Okytes browser host closed the connection | Start Okytes. If it persists, this extension's ID is not registered (see Native-host registration). |
-| Okytes is not running | Open the desktop app. |
+| The Okytes browser host closed the connection | Try again. If it persists, this extension's ID is not registered (see Native-host registration). |
+| Okytes is not running | Open the desktop app. If it does not open by itself, reinstall Okytes so the app and its host are in one folder. |
 | Okytes could not create this download | Check the default download folder in Okytes Settings. |
 | Okytes did not answer in time | The browser keeps the download. The extension retries once with the same request ID, so Okytes never creates a duplicate. |
 

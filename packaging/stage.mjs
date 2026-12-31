@@ -7,6 +7,7 @@ import {
   writeFile,
   cp,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { normalizeTimestamps } from "./timestamps.mjs";
 
@@ -43,6 +44,10 @@ await cp(
   join(output, "third-party-notices"),
   { recursive: true },
 );
+// The app looks for these beside its own executable.
+const videoTools = "apps/desktop/src-tauri/video-tools";
+if (target === "x86_64-pc-windows-msvc" && existsSync(videoTools))
+  await cp(videoTools, join(output, "bin", "video-tools"), { recursive: true });
 // Cargo source archives often have epoch-zero notice timestamps, which cannot
 // be represented by ZIP. A fixed fallback also keeps local archives stable.
 await normalizeTimestamps(

@@ -149,6 +149,53 @@ async fn credential_jobs_require_recapture_after_desktop_restart() {
 }
 
 #[tokio::test]
+async fn the_same_link_continues_after_a_restart_even_with_a_new_query() {
+    let root = tempfile::tempdir().unwrap();
+    let server = TestServer::start(ServerConfig {
+        file_size: 8 * 1024 * 1024,
+        frame_delay: Duration::from_millis(30),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let db = root.path().join("jobs.db");
+    let capture = |query: &str| Capture {
+        url: format!("http://{}/file?{query}", server.addr),
+        filename: Some("big.bin".into()),
+        sha256: None,
+        // Not a login: a restart must not make these jobs need the browser.
+        headers: vec![("Referer".into(), "https://example.com/".into())],
+    };
+    let session = Session::open(&db, root.path()).await.unwrap();
+    let mut captures = session.captures();
+    let id = session
+        .capture(uuid::Uuid::new_v4().to_string(), capture("_gl=one"))
+        .await
+        .unwrap();
+    assert!(!captures.recv().await.unwrap().continued);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while session.get(id.clone()).await.unwrap().bytes == 0.0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(session);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let session = Session::open(&db, root.path()).await.unwrap();
+    let mut captures = session.captures();
+    let again = session
+        .capture(uuid::Uuid::new_v4().to_string(), capture("_gl=two"))
+        .await
+        .unwrap();
+    assert_eq!(again, id);
+    let announced = captures.recv().await.unwrap();
+    assert!(announced.continued && announced.id == id);
+    assert_eq!(session.list(0).await.unwrap().jobs.len(), 1);
+}
+
+#[tokio::test]
 async fn session_headers_never_cross_an_origin_redirect() {
     let root = tempfile::tempdir().unwrap();
     let original = TestServer::start(ServerConfig::default()).await.unwrap();
